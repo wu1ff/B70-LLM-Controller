@@ -1,0 +1,25 @@
+{
+  "window": {
+    "start": "2026-11-22T04:44:41.198918+00:00",
+    "end": "2026-11-22T04:57:57.677804+00:00",
+    "seconds": 796.4788852060447,
+    "cli_exit": 0
+  },
+  "completed": {
+    "single": 160,
+    "prefill": 40,
+    "concurrent": 144
+  },
+  "single_errors": [],
+  "finish": {
+    "length": 115,
+    "stop": 45
+  },
+  "capped_in_reasoning": 86,
+  "server_http200_chat": 378,
+  "server_exception_or_setup": [],
+  "identity_unchanged": true,
+  "raw_identity_order_unchanged": true,
+  "cli_stderr": "",
+  "a0041_observers": []
+}
