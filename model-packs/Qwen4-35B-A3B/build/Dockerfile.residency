@@ -1,0 +1,18 @@
+ARG RELEASE_BASE=ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db
+FROM ${RELEASE_BASE} AS shim
+WORKDIR /build
+COPY patches/007-level-zero-peer-residency/level-zero-peer-residency.patch .
+RUN patch -p1 < level-zero-peer-residency.patch && \
+    sha256sum -c <<'SUM' && \
+    gcc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wl,-z,defs \
+      -o libl0_peer_residency_shim.so l0_peer_residency_shim.c \
+      -lze_loader -ldl -pthread && touch -d @0 libl0_peer_residency_shim.so
+f79e1bbaa18a9c29ac621452dd091c6522f2802d96c51a95ca9cb63f1ee1f10c  l0_peer_residency_shim.c
+SUM
+
+FROM ${RELEASE_BASE}
+COPY --from=shim /build/libl0_peer_residency_shim.so /opt/b70-residency-shim/
+ENV LD_PRELOAD=/opt/b70-residency-shim/libl0_peer_residency_shim.so
+LABEL org.opencontainers.image.version="1.0.1" \
+      org.opencontainers.image.base.name="ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2" \
+      org.opencontainers.image.base.digest="sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db"

@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B: a practical vLLM DFlash2 tuning guide
 
-Qwen4-35B-A3B 1.0.0 serves a group-32 INT4 target and the trained BF16 DFlash2 drafter on two or four Intel Arc Pro B70 GPUs. The release uses BF16 caches, native Qwen4 sparse attention and STANDARD verification. Its development path started with the official FP8 checkpoint. The INT4 checkpoint first earned its place through memory capacity. Faster native routed execution, sparse attention and distributed vocabulary work later made it the stronger serving implementation.
+Qwen4-35B-A3B 1.0.1 serves a group-32 INT4 target and the trained BF16 DFlash2 drafter on two or four Intel Arc Pro B70 GPUs. The release uses BF16 caches, native Qwen4 sparse attention and STANDARD verification. Its development path started with the official FP8 checkpoint. The INT4 checkpoint first earned its place through memory capacity. Faster native routed execution, sparse attention and distributed vocabulary work later made it the stronger serving implementation. Version 1.0.1 also contains the host-memory cost of Level Zero peer residency. [Residency implementation](#level-zero-peer-residency)
 
 C1–C4 denote client concurrency or occupied verifier width as indicated. K7 means seven drafted tokens. TTFT is time to first token or content-bearing update according to the client used. Component clocks, whole serving windows and practical client observations retain their original denominators in the tables below.
 
@@ -136,6 +136,25 @@ The physical device holds a bounded stage for a 2,048-row dispatch. The clean im
 
 Each rank sees one local BF16 KV head over five draft layers, so logical resident draft KV costs 2,560 bytes per window token per rank. One 2,048-token window is about 5 MiB/rank before block rounding and lookahead. A separate replicated `4 × 7 × 248320` FP32 realized-proposal cache takes about 26.5 MiB per rank. These operands, the full-vocabulary sampling workspace and graph allocations have different lifetimes. Each of these buffers has its own ownership requirements under compression or paging.
 
+### Level Zero peer residency
+
+On the 1.0.0 runtime, `zeContextMakeMemoryResident` requests against a peer GPU could cause the driver to back a device USM allocation with system-memory GTT on the peer while the original allocation remained in the owner's VRAM. With large runtime pools this drove host RAM use up even though process RSS and pinned PLE buffers changed little. Matched runs recorded this memory in the host's `GPUActive` counter and corroborated it with per-client resident GTT in DRM `fdinfo`. [Intel Compute Runtime issue #968](https://github.com/intel/compute-runtime/issues/968)
+
+Patch 007 reuses the Flash-Next vLLM 1.0.6 owner-directed residency shim. A `zeMemAllocDevice` epilogue tracks successful device USM allocations by Level Zero context, base address, size and owner device. The successful `zeMemFree` callback removes the record. A `zeContextMakeMemoryResident` prologue classifies the entire requested range in its context and substitutes the owner device for an eligible peer request. The original pointer and byte count proceed through the normal loader and driver call. Owner-device requests and unclassified ranges pass through. Allocations of **4 MiB or less** keep their peer handling for runtime pools. Allocations with oneCCL (`libccl.so.*`) on the allocation call stack keep their peer handling for collectives. [Patch 007](patches/007-level-zero-peer-residency/level-zero-peer-residency.patch)
+
+The image preloads the shared object for both launch paths. Its constructor sets `ZE_ENABLE_TRACING_LAYER=1`, initializes Level Zero and enables the official loader tracer with the residency prologue and allocation/free epilogues. Tracer setup failure stops the process. Qualification checked the shim, Level Zero loader and oneCCL mappings on all GPU workers and correlated PIDs with the active tracer and callback summaries. A two-GPU probe exercised owner handling, a preserved pool peer call, a redirected 5 MiB peer call, an untracked host pointer and successful frees. Across the standalone GPU workers at readiness, `peer_suppressed` counted 343 redirects on TP2 and 882 on TP4. Controller launches recorded 343 and 897, respectively. These counters count calls. [Build integration](BUILD.md#reproduce-the-101-runtime)
+
+| Standalone observation | 1.0.0 → 1.0.1 `GPUActive` (GiB) | Driver-accounted reduction | 1.0.0 → 1.0.1 host used (GiB) |
+| --- | ---: | ---: | ---: |
+| TP2 ready | 55.29 → 5.88 | 49.41 GiB (89.4%) | 83.92 → 33.83 |
+| TP2 after 98,304 cold input tokens | 55.55 → 5.90 | 49.65 GiB (89.4%) | 84.22 → 34.30 |
+| TP4 ready | 99.70 → 11.04 | 88.65 GiB (88.9%) | 137.30 → 47.95 |
+| TP4 after 98,304 cold input tokens | 100.71 → 12.07 | 88.64 GiB (88.0%) | 138.72 → 49.49 |
+
+Host used is `MemTotal − MemAvailable` on the 256 GiB test system. Filesystem pages remained reclaimable, including about 19.07 GiB of page-rounded PLE mappings. Physical VRAM on the serving cards at readiness stayed within 2.02 MiB per card of the 1.0.0 observations.
+
+Both topologies completed cold 32,768- and 98,304-token prompts with zero cached input tokens in the matched standalone runs. Both Controller profiles completed the cold 32,768-token check. Corrected standalone TP4 also retrieved a code near token 120,000 from a cold 196,608-token prompt. `GPUActive` peaked at 12.08 GiB, about 16 MiB above the 98,304-token sample, and physical VRAM stayed flat between those samples. The 1.0.1 KV pools remained **1,130,581 tokens on TP2** and **1,459,277 on TP4**, with four slots sharing the pool and the **1,048,576-token** input-plus-output request limit. [Corrective release parity screen](#101-residency-and-performance-qualification)
+
 ## 8. Attention, prefill, admission and cache capacity
 
 ### Select attention by actual causal extent
@@ -172,7 +191,7 @@ The target's QSA main and compressed-index pages, GDN groups, PLE convolution an
 
 ## 10. The selected vLLM implementation
 
-The release applies patches 001–004 to the pinned vLLM base, followed by patches 005–006 to the pinned vLLM XPU kernel tree. Native GDN, HC and W4A16 libraries are built against the pinned SYCL-TLA headers and oneAPI ABI. The vendored XPU runtime wheel supplies the remaining inherited operators. The selected image passed verification of all nine library outputs and ten XPU operator registrations. The native source includes the final grouped/prefill template rename and removes unused register-ring, fused decode/scale, scale-prefetch and spread-tile experiments from the shipped headers. The recorded cleanup rebuild matched the nine native binaries byte for byte.
+The 1.0.0 base applies patches 001–004 to the pinned vLLM source and 005–006 to the pinned vLLM XPU kernel tree. Native GDN, HC and W4A16 libraries are built against the pinned SYCL-TLA headers and oneAPI ABI. The vendored XPU runtime wheel supplies the remaining inherited operators. The selected base passed verification of all nine library outputs and ten XPU operator registrations. The native source includes the final grouped/prefill template rename and removes unused register-ring, fused decode/scale, scale-prefetch and spread-tile experiments from the shipped headers. The recorded cleanup rebuild matched the nine native binaries byte for byte. The 1.0.1 recipe applies patch 007 in a separate shim stage against the immutable base. It copies the resulting shared object into one additional layer and sets the default `LD_PRELOAD`. [Build recipe](build/Dockerfile.residency) · [Residency build manifest](manifests/residency-shim.json)
 
 | Patch | Selected implementation and reason | Release source |
 | --- | --- | --- |
@@ -182,6 +201,7 @@ The release applies patches 001–004 to the pinned vLLM base, followed by patch
 | 004 | Qwen4 DFlash2 eligibility, BF16 draft convolution, vocabulary top-k/transport and context projection, STANDARD position and request ownership, exact-filter handling, and `Qwen4Int4Worker` integration. | [DFlash2 and verification](patches/004-dflash2-and-verification/dflash2-and-verification.patch) |
 | 005 | W4A16 Python binding and dispatch of grouped, routed, medium and prefill routes, with inherited vendor fallback. | [W4A16 kernel integration](patches/005-w4a16-kernel-integration/w4a16-kernel-integration.patch) |
 | 006 | Native Xe2 group-32 W4A16 operator implementations, three GDN native families and native HC. | [Qwen4 native extensions](patches/006-qwen4-native-extensions/qwen4-native-extensions.patch) |
+| 007 | Owner-directed Level Zero peer residency for eligible tracked device allocations, preserving owner, oneCCL, unclassified and small-pool cases. | [Level Zero peer residency](patches/007-level-zero-peer-residency/level-zero-peer-residency.patch) |
 
 ### Effective serving configuration
 
@@ -227,7 +247,7 @@ QWEN4_XPU_W4A16_PREFILL=1
 QWEN4_XPU_W4A16_ROUTED=1
 ```
 
-The source distribution carries the checksummed patches, pinned manifests, recipes, profiles and licenses. The build context adds separately obtained source archives and the Transformers wheel. Checkpoints and the runtime compiler cache are consumed at serving time. See the [build instructions](BUILD.md), [application order](patches/series.tsv), [native target list](manifests/native-targets.tsv) and [source checksums](SHA256SUMS).
+The source distribution carries the checksummed patches, pinned manifests, recipes, profiles and licenses. Rebuilding the 1.0.0 base adds separately obtained source archives and the Transformers wheel. The 1.0.1 recipe consumes the immutable base and builds the shim against its Level Zero loader. Checkpoints and the runtime compiler cache are consumed at serving time. [Build instructions](BUILD.md) · [Patch inventory](patches/README.md) · [Native target list](manifests/native-targets.tsv) · [Source checksums](SHA256SUMS)
 
 ## 11. Final performance and qualification
 
@@ -300,7 +320,7 @@ The earlier temperature-0.7 TP4 stock run on the preceding execution profile rep
 
 ### Clean 1.0.0 image qualification and short-screen parity
 
-The clean image used for these checks is published as `ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2`. Its immutable reference is `ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db`. The startup checks confirmed native group-32 weights and execution eligibility across all 40 routed layers, loaded all nine libraries on all workers, selected native QSA/indexing and mapped read-only PLE. FULL and all 21 PIECEWISE sizes captured. Greedy and sampled reasoning with EOS, executable interval merging, linked tools, structured output, streaming, cancellation and slot reuse passed both topologies. The one-image case passed both, with a successful ordered two-image case on TP4.
+These historical checks used the clean 1.0.0 image at `ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db`. The startup checks confirmed native group-32 weights and execution eligibility across all 40 routed layers, loaded all nine libraries on all workers, selected native QSA/indexing and mapped read-only PLE. FULL and all 21 PIECEWISE sizes captured. Greedy and sampled reasoning with EOS, executable interval merging, linked tools, structured output, streaming, cancellation and slot reuse passed both topologies. The one-image case passed both, with a successful ordered two-image case on TP4.
 
 | Clean image smoke | TP2 | TP4 |
 | --- | ---: | ---: |
@@ -320,6 +340,23 @@ One correct APC value was wrapped in bold on each topology and failed the strict
 | TP4 clean 1.0.0 | 326.1 / 484.9 / 588.5 / 662.7 | 10.75 / 12.27 / 13.90 / 15.24 |
 
 The matched screens used 11 seeded chat, code and math prompts per level with a 192-token cap. The update gap is the median of request medians, and C1 cycle estimates stayed within 0.3%. TP4 C4 repeats returned 815.9 and 814.1 tok/s with gaps of 15.24 and 15.27 ms. The three waves delivered 2,112 tokens each with 3.374, 3.859 and 3.690 tokens per verification. TP4 C3 repeats reached 655.4 and 615.3 tok/s with 13.88 ms gaps. The short screen supports cadence parity within its measured bounds. The clean image’s measured scope was functional smoke and the short parity screen.
+
+### 1.0.1 residency and performance qualification
+
+The corrected `vllm-dflash2` image was compared directly with clean 1.0.0 using 11 matched, seeded chat, code and math fixtures per concurrency on each topology. This warmed screen and the cold residency checks in §7 are the 1.0.1 measurements. The BetterBench tables above retain the original pre-packaging measurements. [Corrective image identity](manifests/residency-shim.json)
+
+| TP | Concurrency | Output cap | 1.0.0 → 1.0.1 aggregate tok/s | 1.0.0 → 1.0.1 median update gap (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| TP2 | 1 | 192 | 251.73 → 249.64 | 14.01 → 14.02 |
+| TP2 | 2 | 64 | 329.02 → 327.62 | 16.91 → 16.75 |
+| TP2 | 3 | 192 | 474.27 → 446.93 | 19.58 → 19.67 |
+| TP2 | 4 | 192 | 523.24 → 522.17 | 22.06 → 22.10 |
+| TP4 | 1 | 192 | 313.15 → 307.41 | 10.77 → 10.74 |
+| TP4 | 2 | 192 | 485.98 → 488.64 | 12.40 → 12.27 |
+| TP4 | 3 | 192 | 623.96 → 648.30 | 13.97 → 13.94 |
+| TP4 | 4 | 192 | 729.45 → 775.93 | 15.35 → 15.24 |
+
+Median streamed update gaps stayed within 1.1%, supporting parity in warmed decode cadence. TP2 C3 aggregate throughput fell 5.8% in the 192-token window with 7.7% fewer tokens per verification and rose 4.2% in the separate 64-token window. The TP2 C2 pair uses the 64-token window because source-archive replay overlapped the 192-token run. Both topologies also passed functional checks for reasoning and EOS, code, tool continuation, structured output, vision limits, APC and DFlash2, with working ARC-enabled XCCL collectives checked under Controller 1.0.2.
 
 ### Practical session · NEON DRIFT — A Cyberpunk Flythrough
 

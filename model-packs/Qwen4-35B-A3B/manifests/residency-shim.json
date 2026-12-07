@@ -1,0 +1,17 @@
+{
+  "source": "Qualified Flash-Next vLLM release 1.0.6, patches/production/native/residency-shim/l0_peer_residency_shim.c",
+  "source_sha256": "f79e1bbaa18a9c29ac621452dd091c6522f2802d96c51a95ca9cb63f1ee1f10c",
+  "patch_sha256": "5b6e3468ccd8c28d9edd2a9d2c132e61af9add8e8a1da30a2ae65475b9c990b2",
+  "binary": "/opt/b70-residency-shim/libl0_peer_residency_shim.so",
+  "binary_sha256": "ae2c82f549d97393268cbd7b90dba7cf38fd00dbccae54f090b1a545e5613b3c",
+  "gnu_build_id": "8586cc1050298239bb439e45022432a4c9349227",
+  "compiler_package": "gcc-13 13.3.0-6ubuntu2~24.04.1",
+  "loader": "libze_loader.so.1.32.0",
+  "loader_sha256": "b764efda507f173560fa6055d433dd5c76140180b4a7c532e1cea813cde67363",
+  "compute_runtime": "26.31.39395.16",
+  "driver_sha256": "50adb6b727d027309039803033d41efeae4b248589ee363f321c0d538c7de3ff",
+  "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2",
+  "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10",
+  "base_manifest": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db",
+  "oci_config": "sha256:7706bbaeca02a7bdc574d10eb7760eb257524b15c0122d10e6fdc8437ede18bf"
+}

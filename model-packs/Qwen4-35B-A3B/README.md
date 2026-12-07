@@ -1,4 +1,6 @@
-# Qwen4-35B-A3B 1.0.0 — Intel Arc Pro B70
+# Qwen4-35B-A3B 1.0.1 — Intel Arc Pro B70
+
+1.0.1 reduces driver-owned host memory by directing eligible Level Zero peer residency requests to the GPU that owns the allocation. The runtime enables the correction for standalone and Controller-managed TP2 and TP4. [Residency implementation and measurements](TUNING_GUIDE.md#level-zero-peer-residency)
 
 This vLLM model pack serves Qwen4-35B-A3B with an INT4 W4A16 target and a trained BF16 DFlash2 drafter. One image serves either two or four Intel Arc Pro B70 GPUs through an OpenAI-compatible API.
 
@@ -14,7 +16,7 @@ This vLLM model pack serves Qwen4-35B-A3B with an INT4 W4A16 target and a traine
 
 ## BetterBench performance
 
-One BetterBench 0.6.1 run per topology used corpus 1.0 on the accepted pre-packaging implementation. The published TP2 measurements used the physical GPUs at `0000:03:00.0` and `0000:83:00.0` on the benchmark host, corresponding to PCI-ordered Level Zero affinity `0,2`. Subsequent functional checks and a short C1–C4 comparison established warmed performance parity on the clean 1.0.0 image. [BetterBench 0.6.1](https://github.com/GGZ14/BetterBench/releases/tag/v0.6.1) · [Qualification details](TUNING_GUIDE.md#11-final-performance-and-qualification)
+One BetterBench 0.6.1 run per topology used corpus 1.0 on the accepted pre-packaging implementation. The published TP2 measurements used the physical GPUs at `0000:03:00.0` and `0000:83:00.0` on the benchmark host, corresponding to PCI-ordered Level Zero affinity `0,2`. Subsequent functional checks and a short C1–C4 comparison qualified the clean 1.0.0 image. Qualification for 1.0.1 used a separate warmed C1–C4 comparison against 1.0.0, plus functional and residency checks. [BetterBench 0.6.1](https://github.com/GGZ14/BetterBench/releases/tag/v0.6.1) · [Qualification details](TUNING_GUIDE.md#11-final-performance-and-qualification)
 
 | Weighted single-stream metric | TP2 | TP4 |
 | --- | ---: | ---: |
@@ -88,14 +90,16 @@ Here K means 1,000 tokens. The deepest request generated a short 159-token reply
 
 ## System requirements and capabilities
 
-Use Linux amd64 with a working Intel `xe` driver and Level Zero stack, Docker, and access to the selected GPUs' card and render devices. Allow about **44.4 GiB** of NVMe storage for the two pinned checkpoints, plus space for the runtime image and persistent compiler caches. The benchmark host had 256 GiB RAM. A minimum host RAM requirement has yet to be qualified. The disk-backed PLE tables use the Linux filesystem cache.
+Use Linux amd64 with a working Intel `xe` driver and Level Zero stack, Docker, and access to the selected GPUs' card and render devices. Allow about **44.4 GiB** of NVMe storage for the two pinned checkpoints, plus space for the runtime image and persistent compiler caches.
+
+Budget host RAM above the observed **34.3 GiB for TP2** and **49.5 GiB for TP4** of system-wide use (`MemTotal − MemAvailable`) with 1.0.1 after a 98,304-token cold request. Allow headroom for other workloads and about **19 GiB** of reclaimable PLE file cache for warm reads. The residency correction reduced driver-accounted host memory at readiness by **49.4 GiB on TP2** and **88.7 GiB on TP4**. These sizing measurements come from a 256 GiB host. [Memory accounting and long-context measurements](TUNING_GUIDE.md#level-zero-peer-residency)
 
 | Profile | GPUs | GPU memory utilization setting | Reported shared KV pool | Image input per request |
 | --- | --- | ---: | ---: | --- |
 | [TP2](profiles/tp2.json) | 2× 32 GiB Arc Pro B70 | 91.5% | 1,130,581 tokens | 1 image, up to 336 × 336 |
 | [TP4](profiles/tp4.json) | 4× 32 GiB Arc Pro B70 | 83% | 1,459,277 tokens | 2 images, up to 336 × 336 each |
 
-TP2 needs more free memory per card at startup. The clean-image engine targeted 27.72 GiB per card on TP2 and 25.15 GiB on TP4, using its reported device capacity. Both profiles admit **1,048,576 input-plus-output tokens per request** at the model's native limit. Four concurrent request slots share the listed cache pool. The clean image established admission and cache allocation on both topologies. Full-length execution was qualified on the earlier FP8 TP4 implementation and remains unqualified on the clean INT4 image. [Context and cache qualification](TUNING_GUIDE.md#11-final-performance-and-qualification)
+TP2 needs more free memory per card at startup. The clean-image engine targeted 27.72 GiB per card on TP2 and 25.15 GiB on TP4, using its reported device capacity. Both profiles admit **1,048,576 input-plus-output tokens per request** at the model's native limit. Four concurrent request slots share the listed cache pool. The 1.0.1 qualification confirmed the same admission limit and KV pools and ran cold prompts up to **98,304 input tokens on TP2** and **196,608 on TP4**. The full-length execution measurement comes from the earlier FP8 TP4 implementation. [Context and cache qualification](TUNING_GUIDE.md#11-final-performance-and-qualification)
 
 The API supports streaming, separated Qwen4 reasoning, automatic function tool calls with tool-result continuation, schema-constrained structured output, and the bounded image inputs above. The target handles vision. The drafter is text-only, and video is disabled.
 
@@ -103,10 +107,12 @@ The API supports streaming, separated Qwen4 reasoning, automatic function tool c
 
 ### B70 LLM Controller
 
-1. Install B70 LLM Controller **1.0.2 or newer**. Run `b70ctl --version` to check it. In `b70ctl`, open **Model Packs → Browse Available Packs** and choose **Qwen4-35B-A3B INT4 DFlash2 (Controller 1.0.2+)**. [Controller releases](https://github.com/wu1ff/B70-LLM-Controller/releases/tag/v1.0.2)
-2. Select the **Qwen4-35B-A3B INT4** target. Controller acquires the runtime by its immutable GHCR digest, installs or reuses the target and drafter at their pinned revisions, and mounts both checkpoints read-only. To import a local pack, extract the archive, run `sha256sum -c SHA256SUMS` from its root, then select that directory in **Model Packs → Import Local Pack**. [Pack manifest](pack.json) · [Checkpoint preparation](BUILD.md#prepare-the-external-checkpoints)
+1. Install B70 LLM Controller **1.0.2 or newer** and run `b70ctl --version` to check it. Open **Model Packs → Browse Available Packs** and choose **Qwen4-35B-A3B INT4 DFlash2 (Controller 1.0.2+)**, version **1.0.1**. [Controller release](https://github.com/wu1ff/B70-LLM-Controller/releases/tag/v1.0.2)
+2. Select the **Qwen4-35B-A3B INT4** target. Controller acquires the corrected runtime by its immutable GHCR digest, installs or reuses the pinned checkpoints, and mounts them read-only. For a local import, download and extract the 1.0.1 model-pack archive, verify `sha256sum -c SHA256SUMS` from its root, and select that directory in **Model Packs → Import Local Pack**. [Pack release](https://github.com/wu1ff/B70-LLM-Controller/releases/tag/qwen4-35b-a3b-v1.0.1) · [Pack manifest](pack.json) · [Checkpoint preparation](BUILD.md#prepare-the-external-checkpoints)
 3. In **Run Model**, choose **Qwen4-35B-A3B INT4**, the card count, the **1,048,576** context profile and **DFlash2**. Use **Local** to bind `127.0.0.1` or **LAN** to bind all IPv4 interfaces. The default host port is 8000.
 4. Use **Runtime** to check readiness, view logs or stop serving. When `GET /health` returns HTTP 200, use `/v1` on the selected host port and API model ID `qwen4-int4`. The compatibility alias `qwen4-fp8` serves the same INT4 checkpoint. Controller binds a persistent cache at `/cache` for the runtime image and host stack. Triton uses `/cache/triton/tp2` for TP2 and `/cache/triton/tp4` for TP4 so each topology can reuse its own compiled kernels across launches.
+
+To upgrade an existing 1.0.0 installation, stop its running service through **Runtime**, reopen **Browse Available Packs**, select the Qwen4 entry marked **Update Available**, and confirm the update to **1.0.1**. Then launch from the 1.0.1 pack. An installed 1.0.0 manifest stays pinned to the old image digest even after the public tag moves. If you imported 1.0.1 locally, select that version in **Run Model** and use **Finish Update** in the catalog to retire 1.0.0.
 
 The managed launch exposes the complete `/dev/dri` device directory and mounts `/dev/dri/by-path` read-only for oneCCL. Level Zero enumerates GPUs in ascending PCI order and applies each profile's `ZE_AFFINITY_MASK`. Use `xpu-smi discovery` to check PCI addresses on an all-B70 host. The shipped TP2 mask `0,1` selects the first two devices, which are `0000:03:00.0` and `0000:43:00.0` on the benchmark host. TP4 uses `0,1,2,3`. The launch uses a flat device hierarchy, Docker's default seccomp profile, private IPC and 8 GiB of shared memory.
 
@@ -114,10 +120,14 @@ For a different pair or a mixed-GPU host, identify the intended cards in the com
 
 ### Standalone Docker
 
-The qualified image is available from the [GHCR package](https://github.com/users/wu1ff/packages/container/package/qwen4-35b-a3b-b70). To use the immutable reference in the launch example, set `QWEN4_IMAGE` to `ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db` and pull that reference.
+The 1.0.1 runtime is published at `ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2`. The launch example defaults to the corrected immutable reference. If you previously pinned the 1.0.0 digest, update the image reference and recreate the container with the corrected image. [GHCR package](https://github.com/users/wu1ff/packages/container/package/qwen4-35b-a3b-b70)
 
 1. Follow the checkpoint instructions to download and verify both pinned snapshots. Mount them read-only at `/checkpoint` and `/draft`. Use materialized snapshots or make any linked Hub blobs visible in the container. [Checkpoint preparation](BUILD.md#prepare-the-external-checkpoints)
-2. Pull the qualified runtime with `docker pull ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2` and launch the chosen profile as shown below. Expose the selected B70s and their matching DRM by-path entries, set 8 GiB shared memory and unlimited memlock, and retain a writable Triton cache for that topology. [TP2 profile](profiles/tp2.json) · [TP4 profile](profiles/tp4.json)
+2. Pull the pinned 1.0.1 image and launch the chosen profile as shown below. Expose the selected B70s and their matching DRM by-path entries, set 8 GiB shared memory and unlimited memlock, and retain a writable Triton cache for that topology. [TP2 profile](profiles/tp2.json) · [TP4 profile](profiles/tp4.json)
+
+```bash
+docker pull --platform linux/amd64 ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10
+```
 
 <details>
 <summary>Standalone Docker launch example</summary>
@@ -143,7 +153,10 @@ if len(set(addresses)) != int(topology[-1]) or len(addresses) != int(topology[-1
 profile = json.loads(Path(f'profiles/{topology}.json').read_text())
 cache = Path.home() / '.cache' / 'qwen4-35b-a3b' / topology
 cache.mkdir(parents=True, exist_ok=True)
-image = os.environ.get('QWEN4_IMAGE', 'ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2')
+image = os.environ.get(
+    'QWEN4_IMAGE',
+    'ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10',
+)
 command = [
     'docker', 'run', '--rm', '--init', '--pull=never', '--name', f'qwen4-{topology}',
     '--publish', '127.0.0.1:8000:8000', '--shm-size', '8g', '--ulimit', 'memlock=-1:-1',
@@ -180,4 +193,4 @@ Use `docker logs qwen4-tp2` to inspect startup and `docker stop qwen4-tp2` to st
 - Artur Fierka (`afierka-intel`) contributed the pinned Intel XPU port shipped as the first patch in the series. [vLLM PR #71939](https://github.com/vllm-project/vllm/pull/71939) · [Pinned contribution](https://github.com/vllm-project/vllm/commit/b4116a4828cdda5a7a549f9cc0156f59b88f0246)
 - Qwen provides the original model. Avesed provides the INT4 W4A16 target at `6f04793c74d66204a46488a1911ae6c595185705`. RadixArk provides the trained BF16 DFlash2 drafter at `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`. The checkpoints are acquired separately under their respective terms. [Target snapshot](https://huggingface.co/Avesed/Qwen4-35B-A3B-INT4-W4A16/tree/6f04793c74d66204a46488a1911ae6c595185705) · [Drafter snapshot](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7)
 
-The source bundle includes six patches, pinned dependency and checkpoint manifests, the build recipes, both serving profiles, and upstream licenses. [Tuning guide](TUNING_GUIDE.md) · [Build and checkpoint instructions](BUILD.md) · [Patch series](patches/series.tsv) · [Source lock](manifests/source-lock.json) · [Checksums](SHA256SUMS) · [Licenses](licenses/)
+The source bundle includes the six base patches, the 007 residency patch, pinned dependency and checkpoint manifests, both build recipes and serving profiles, and upstream licenses. [Tuning guide](TUNING_GUIDE.md) · [Build and checkpoint instructions](BUILD.md) · [Patch inventory](patches/README.md) · [Source lock](manifests/source-lock.json) · [Residency build manifest](manifests/residency-shim.json) · [Checksums](SHA256SUMS) · [Licenses](licenses/)
