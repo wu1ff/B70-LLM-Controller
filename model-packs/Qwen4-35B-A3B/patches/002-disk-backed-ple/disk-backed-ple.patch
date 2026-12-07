@@ -1,0 +1,777 @@
+diff --git a/setup.py b/setup.py
+index 883e8379d9cdff2f2c1476e030d6fdd64fd16afa..d7efc1b8460a98791969b5e4f2e86dbe193bda53 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1636,6 +1636,7 @@ package_data = {
+         "py.typed",
+         "libs/*.so*",
+         "model_executor/layers/fused_moe/configs/*.json",
++        "models/qwen4_exp/xpu/ple_*_headers.json",
+         # Tuned kernel configs must be explicit: the setuptools-scm git
+         # file-finder is inactive when building from a .git-less tree
+         # (e.g. tarball/sdist builds), which silently drops them from
+diff --git a/vllm/config/engram.py b/vllm/config/engram.py
+index ee37cdb02ae558b47872e7ddfc1d4355a6e90bd2..6c86edea7f854a909578c3eedb8a60e0e5445e4e 100644
+--- a/vllm/config/engram.py
++++ b/vllm/config/engram.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ from typing import TYPE_CHECKING, Literal, Self
+ 
+@@ -166,8 +167,10 @@ class EngramConfig:
+         if self.disk_offload:
+             from vllm.platforms import current_platform
+ 
+-            if field != "ple_layer_ids" or not current_platform.is_cuda():
+-                raise ValueError("disk_offload requires a Qwen4Exp model on CUDA")
++            if field != "ple_layer_ids" or not (
++                current_platform.is_cuda() or current_platform.is_xpu()
++            ):
++                raise ValueError("disk_offload requires Qwen4Exp on CUDA or XPU")
+         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
+             raise ValueError(
+                 "peer_group_size requires a model with Engram pool support"
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index a508ac26064f574714d5243b75c7f34d65377b29..e0ef580f51e099faa7e555a3aa234694626e8444 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ from __future__ import annotations
+ 
+ import dataclasses
+@@ -389,6 +390,7 @@ class DefaultModelLoader(BaseModelLoader):
+                         shuffle_safetensors_files=(
+                             self.load_config.shuffle_safetensors_files
+                         ),
++                        is_unused_weight=source.is_unused_weight,
+                     )
+         else:
+             if extra_config.get("enable_multithread_load"):
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index a2cca4577ee6da3078e165641fafb164988a30ec..2c5e5430ef11d9469a24ff255361987afbb5bf4b 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Utilities for downloading and initializing model weights."""
+ 
+ import asyncio
+@@ -1067,6 +1068,7 @@ def safetensors_weights_iterator(
+     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+     shuffle_safetensors_files: bool = False,
++    is_unused_weight: Callable[[str], bool] | None = None,
+ ) -> Generator[tuple[str, torch.Tensor], None, None]:
+     """Iterate over the weights in the model safetensor files.
+ 
+@@ -1193,7 +1195,9 @@ def safetensors_weights_iterator(
+         else:
+             with safe_open(st_file, framework="pt") as f:
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if (
++                        is_unused_weight is not None and is_unused_weight(name)
++                    ) or should_skip_weight(name, local_expert_ids):
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
+diff --git a/vllm/models/qwen4_exp/xpu/disk_ple.py b/vllm/models/qwen4_exp/xpu/disk_ple.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff10f6511ec1bd09552551131f79fe36822aaa13
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/disk_ple.py
+@@ -0,0 +1,227 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
++"""Read-only checkpoint PLE with a serialized, fixed-address XPU stage."""
++
++import struct
++import threading
++from pathlib import Path
++
++import numpy as np
++import torch
++
++from vllm.config import get_current_vllm_config
++from vllm.logger import init_logger
++from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
++
++from ..common.ngram_embedding import (
++    Qwen4ExpPLEEmbedding,
++    Qwen4ExpPLEFp8EmbeddingMethod,
++)
++from .disk_ple_checkpoint import ROW_BYTES, TABLE_ROWS, MappedRows
++
++logger = init_logger(__name__)
++# A failed fence prevents safe release of DMA storage before process teardown.
++_quarantine: list[object] = []
++
++
++class Qwen4ExpPLEXpuDiskEmbedding(Qwen4ExpPLEEmbedding, WeightReloadValidator):
++    def __init__(
++        self, num_embeddings: int, embedding_dim: int, *,
++        num_ngram_heads: int, max_total_tokens: int, **kwargs,
++    ) -> None:
++        config = get_current_vllm_config()
++        parallel = config.parallel_config
++        spec = config.speculative_config
++        if (
++            (num_embeddings, embedding_dim, num_ngram_heads) != (TABLE_ROWS, ROW_BYTES, 16)
++            or not isinstance(kwargs["embedding_method"], Qwen4ExpPLEFp8EmbeddingMethod)
++            or not kwargs["reduce_results"]
++            or parallel.tensor_parallel_size not in (2, 4)
++            or parallel.data_parallel_size != 1
++            or parallel.pipeline_parallel_size != 1
++            or parallel.prefill_context_parallel_size != 1
++            or parallel.decode_context_parallel_size != 1
++            or parallel.use_ubatching
++            or (spec is not None and spec.method not in ("mtp", "dflash"))
++        ):
++            raise ValueError("XPU disk PLE requires official FP8, TP2/TP4, and K0, MTP or DFlash2")
++        load = config.load_config
++        if (
++            load.load_format not in ("auto", "safetensors")
++            or load.safetensors_load_strategy != "lazy"
++            or load.model_loader_extra_config.get("enable_multithread_load")
++        ):
++            raise ValueError("XPU disk PLE requires the default lazy safetensors loader")
++        super().__init__(num_embeddings, embedding_dim, **kwargs)
++        self._root = Path(config.model_config.model)
++        self._capacity = max(
++            max_total_tokens, *(config.compilation_config.cudagraph_capture_sizes or [0])
++        )
++        self._heads = num_ngram_heads
++        self._table: MappedRows | None = None
++        self._lock = threading.Lock()
++        self._owner = None
++        self._prepared_tokens = -1
++        self._pending = False
++        self._closed = False
++        self._failed = False
++
++    def allocate_embedding_weight(self, num_embeddings, embedding_dim, dtype):
++        return torch.empty((0, embedding_dim), dtype=dtype, device="cpu")
++
++    def validate_weight_reload(self) -> None:
++        raise ValueError("XPU disk PLE does not support weight reload")
++
++    def weight_loader(self, param, loaded_weight, checkpoint_start=None) -> None:
++        if param is self.weight:
++            raise ValueError("XPU disk PLE rows must bypass the model weight loader")
++        super().weight_loader(param, loaded_weight, checkpoint_start)
++
++    def bind_file_shards(self) -> None:
++        if self._table is not None or self._closed:
++            self.validate_weight_reload()
++        rank = self.shard_indices
++        owner = MappedRows(
++            self._root, rank.org_vocab_start_index, rank.org_vocab_end_index
++        )
++        try:
++            scale = struct.unpack("<f", struct.pack("<I", owner.scale_bits << 16))[0]
++            if not np.isfinite(scale) or scale <= 0 or self.weight_scale.item() != scale:
++                raise ValueError("XPU disk PLE scale differs from official BF16 scalar")
++            shape = (self._capacity, self._heads)
++            self._ids = torch.empty(shape, dtype=torch.int64, device="cpu", pin_memory=True)
++            self._padding = torch.empty(
++                self._capacity, dtype=torch.bool, device="cpu", pin_memory=True
++            )
++            self._host = torch.empty(
++                (*shape, ROW_BYTES), dtype=torch.uint8, device="cpu", pin_memory=True
++            )
++            self._device = torch.empty_like(self._host, device=self.weight_scale.device)
++            self._copy_event = torch.xpu.Event()
++            if not all(t.is_pinned() for t in (self._ids, self._padding, self._host)):
++                raise RuntimeError("XPU disk PLE could not pin its staging allocations")
++        except BaseException:
++            owner.close()
++            raise
++        self._table = owner
++        logger.info(
++            "XPU disk PLE mmap ready: rows=[%d,%d) regions=%d "
++            "mapped_bytes=%d weight_bytes=%d host_stage_bytes=%d "
++            "device_stage_bytes=%d capacity=%d scale=%s",
++            owner.first, owner.end, len(owner._regions),
++            sum(len(mapping) for _, mapping, _ in owner._regions),
++            self.weight.untyped_storage().nbytes(),
++            self._host.nbytes + self._ids.nbytes + self._padding.nbytes,
++            self._device.nbytes, self._capacity, scale,
++        )
++
++    def prepare(
++        self, ids: torch.Tensor | None, actual: int, padded: int,
++        is_padding: torch.Tensor | None = None,
++    ) -> None:
++        """Publish this dispatch's rows before forward or graph replay."""
++        if not self._lock.acquire(blocking=False):
++            raise RuntimeError("Concurrent XPU disk PLE preparation")
++        try:
++            self._prepared_tokens = -1
++            if self._table is None or self._closed or self._failed:
++                raise RuntimeError("XPU disk PLE stage unavailable")
++            if not 0 <= actual <= padded <= self._capacity:
++                raise ValueError("XPU disk PLE stage capacity exceeded")
++            if torch.xpu.is_current_stream_capturing():
++                raise RuntimeError("Prepare XPU disk PLE outside graph capture")
++            if ids is not None and (
++                ids.shape != (actual, self._heads)
++                or ids.dtype != torch.int64 or ids.device != self._device.device
++            ):
++                raise ValueError("Invalid XPU disk PLE IDs")
++            if is_padding is not None and (
++                is_padding.shape != (actual,)
++                or is_padding.dtype != torch.bool
++                or is_padding.device != self._device.device
++            ):
++                raise ValueError("Invalid XPU disk PLE padding mask")
++            stream = torch.xpu.current_stream(self._device.device)
++            owner = (stream, threading.get_ident())
++            try:
++                if self._owner is not None and owner != self._owner:
++                    # The old stream may still be reading the device stage.
++                    self._owner[0].synchronize()
++                self._owner = owner
++                if ids is not None and actual:
++                    # This fence also retires prior H2D from the same stream.
++                    self._ids[:actual].copy_(ids, non_blocking=True)
++                    if is_padding is not None:
++                        self._padding[:actual].copy_(is_padding, non_blocking=True)
++                    stream.synchronize()
++                elif self._pending:
++                    self._copy_event.synchronize()
++                self._pending = False
++            except BaseException:
++                self._failed = True
++                _quarantine.append(self)
++                raise
++
++            stage = self._host[:padded].numpy()
++            stage.fill(0)
++            if ids is not None and actual:
++                row_ids = self._ids[:actual].numpy()
++                invalid = (row_ids < 0) | (row_ids >= TABLE_ROWS)
++                if is_padding is not None:
++                    mask = self._padding[:actual].numpy()
++                    invalid[mask] = False
++                    row_ids[mask] = -1
++                if invalid.any():
++                    raise ValueError("XPU disk PLE hash outside the checkpoint table")
++                self._table.gather(
++                    row_ids.reshape(-1), stage[:actual].reshape(-1, ROW_BYTES)
++                )
++            if padded:
++                try:
++                    self._pending = True
++                    self._device[:padded].copy_(self._host[:padded], non_blocking=True)
++                    self._copy_event.record(stream)
++                except BaseException:
++                    self._failed = True
++                    _quarantine.append(self)
++                    raise
++            self._prepared_tokens = padded
++        finally:
++            self._lock.release()
++
++    def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
++        raise RuntimeError("XPU disk PLE is prepared by model state")
++
++    def finalize_prefetch(self, total_tokens: int) -> torch.Tensor:
++        if self._closed or self._failed or self._prepared_tokens != total_tokens:
++            raise RuntimeError("XPU disk PLE has no prepared dispatch")
++        # Only one rank contributes to each row. Preserve the raw FP8 bits.
++        return self._reduce_etp_embeddings(
++            self._device[:total_tokens].view(torch.float8_e4m3fn)
++        )
++
++    def close(self) -> None:
++        with self._lock:
++            if self._closed:
++                return
++            if self._failed:
++                raise RuntimeError("Cannot release a quarantined XPU disk PLE stage")
++            try:
++                if self._owner is not None:
++                    self._owner[0].synchronize()
++            except BaseException:
++                self._failed = True
++                _quarantine.append(self)
++                raise
++            if self._table is not None:
++                self._table.close()
++                self._table = None
++            self._closed = True
++
++    def __del__(self) -> None:
++        if hasattr(self, "_lock"):
++            try:
++                self.close()
++            except BaseException:
++                _quarantine.append(self)
+diff --git a/vllm/models/qwen4_exp/xpu/disk_ple_checkpoint.py b/vllm/models/qwen4_exp/xpu/disk_ple_checkpoint.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e6bb0da3485c2e30e5556082bdc89b65ada20ad
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/disk_ple_checkpoint.py
+@@ -0,0 +1,188 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
++"""Resolve the pinned Qwen4 PLE regions on read-only file descriptors."""
++
++import hashlib
++import json
++import mmap
++import os
++import struct
++from contextlib import ExitStack
++from dataclasses import dataclass
++from pathlib import Path
++
++import numpy as np
++
++REPO = "Qwen/Qwen4-35B-A3B-FP8"
++REVISION = "4d35041fcd017a5608bd83bb65388757919d029c"
++PLE_HEADERS = {
++    (REPO, REVISION): "ple_fp8_headers.json",
++    ("Avesed/Qwen4-35B-A3B-INT4-W4A16", "6f04793c74d66204a46488a1911ae6c595185705"):
++        "ple_avesed_headers.json",
++}
++PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
++ROW_BYTES = 128
++TABLE_ROWS = 160_003_584
++PARTS = 128
++
++
++
++_PLE_POPULATE = os.environ.get("QWEN4_XPU_PLE_POPULATE", "1") != "0"
++_MADV_POPULATE_READ = getattr(mmap, "MADV_POPULATE_READ", 22)
++# Apply access advice during population, then use random access for gathers.
++_PLE_POPULATE_ADVICE = os.environ.get("QWEN4_XPU_PLE_POPULATE_ADVICE", "sequential")
++
++@dataclass(frozen=True)
++class Region:
++    filename: str
++    first: int
++    end: int
++    offset: int
++
++
++def resolve(root: Path, files: ExitStack) -> tuple[
++    list[Region], dict[str, int], tuple[int, int]
++]:
++    receipt = json.loads((root / ".b70-model.json").read_text())
++    header_manifest = PLE_HEADERS.get((receipt["repo"], receipt["revision"]))
++    if header_manifest is None:
++        raise ValueError("Disk PLE requires a supported, pinned Qwen4 checkpoint")
++    identities = json.loads(Path(__file__).with_name(header_manifest).read_text())
++
++    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
++    keys = [f"{PREFIX}shard_{part}.weight" for part in range(PARTS)]
++    scale_key = PREFIX + "weight_scale"
++    expected = set(keys) | {scale_key}
++    if (
++        {name for name in index if name.startswith(PREFIX)} != expected
++        or {index[name] for name in expected} != identities.keys()
++        or len(identities) != 11
++    ):
++        raise ValueError("Unexpected pinned Qwen4 PLE index layout")
++
++    headers = {}
++    descriptors = {}
++    inodes = set()
++    for filename, (size, header_sha256) in identities.items():
++        file = files.enter_context((root / filename).open("rb"))
++        fd = file.fileno()
++        stat = os.fstat(fd)
++        inode = (stat.st_dev, stat.st_ino)
++        if stat.st_size != size or inode in inodes:
++            raise ValueError(f"Invalid or duplicate PLE shard identity: {filename}")
++        inodes.add(inode)
++        length_bytes = file.read(8)
++        length, = struct.unpack("<Q", length_bytes)
++        if not 0 < length <= 1 << 20:
++            raise ValueError(f"Invalid PLE safetensors header length: {filename}")
++        header = file.read(length)
++        if hashlib.sha256(length_bytes + header).hexdigest() != header_sha256:
++            raise ValueError(f"PLE safetensors header identity mismatch: {filename}")
++        base = 8 + length
++        tensors = json.loads(header)
++        disk_names = {name for name in tensors if name.startswith(PREFIX)}
++        if disk_names != {name for name in expected if index[name] == filename}:
++            raise ValueError(f"PLE weight index disagrees with {filename}")
++        headers[filename] = (base, size, tensors)
++        descriptors[filename] = fd
++
++    def offsets(key: str, dtype: str, shape: list[int], nbytes: int) -> int:
++        filename = index[key]
++        base, size, tensors = headers[filename]
++        tensor = tensors[key]
++        start, end = tensor["data_offsets"]
++        if (
++            tensor["dtype"] != dtype
++            or tensor["shape"] != shape
++            or not 0 <= start < end <= size - base
++            or end - start != nbytes
++        ):
++            raise ValueError(f"Invalid PLE checkpoint tensor {key} in {filename}")
++        return base + start
++
++    scale_offset = offsets(scale_key, "BF16", [1], 2)
++    scale_bits, = struct.unpack("<H", os.pread(descriptors[index[scale_key]], 2, scale_offset))
++    rows_per_part = (TABLE_ROWS + PARTS - 1) // PARTS
++    regions: list[Region] = []
++    for part, key in enumerate(keys):
++        first = part * rows_per_part
++        end = min(first + rows_per_part, TABLE_ROWS)
++        nbytes = (end - first) * ROW_BYTES
++        offset = offsets(key, "F8_E4M3", [end - first, ROW_BYTES], nbytes)
++        filename = index[key]
++        if regions and filename == regions[-1].filename:
++            previous = regions[-1]
++            if offset != previous.offset + (first - previous.first) * ROW_BYTES:
++                raise ValueError(f"Non-contiguous PLE tensor offsets in {filename}")
++            regions[-1] = Region(filename, previous.first, end, previous.offset)
++        else:
++            regions.append(Region(filename, first, end, offset))
++    if len(regions) != len(identities) or regions[-1].end != TABLE_ROWS:
++        raise ValueError("Incomplete PLE row coverage")
++    return regions, descriptors, (scale_offset, scale_bits)
++
++
++class MappedRows:
++    def __init__(self, root: Path, first: int, end: int) -> None:
++        self._regions: list[tuple[Region, mmap.mmap, int]] = []
++        self.first = first
++        self.end = end
++        if not 0 <= first < end <= TABLE_ROWS:
++            raise ValueError("Invalid PLE owner row range")
++        try:
++            with ExitStack() as files:
++                layout, descriptors, (_, self.scale_bits) = resolve(root, files)
++                for region in layout:
++                    lo, hi = max(first, region.first), min(end, region.end)
++                    if lo >= hi:
++                        continue
++                    offset = region.offset + (lo - region.first) * ROW_BYTES
++                    start = offset // mmap.ALLOCATIONGRANULARITY * mmap.ALLOCATIONGRANULARITY
++                    length = offset - start + (hi - lo) * ROW_BYTES
++                    mapping = mmap.mmap(
++                        descriptors[region.filename], length,
++                        access=mmap.ACCESS_READ, offset=start,
++                    )
++                    self._regions.append(
++                        (Region(region.filename, lo, hi, offset), mapping, offset - start)
++                    )
++                    if _PLE_POPULATE:
++                        # populate this process's page tables for the
++                        # read-only rows once, so decode-time row gathers do
++                        # not take a minor fault per touched page. The bytes
++                        # read are unchanged.
++                        try:
++                            if _PLE_POPULATE_ADVICE == "willneed":
++                                mapping.madvise(mmap.MADV_WILLNEED)
++                                mapping.madvise(mmap.MADV_RANDOM)
++                            elif _PLE_POPULATE_ADVICE == "sequential":
++                                mapping.madvise(mmap.MADV_SEQUENTIAL)
++                            else:
++                                mapping.madvise(mmap.MADV_RANDOM)
++                            mapping.madvise(_MADV_POPULATE_READ)
++                        except OSError:
++                            pass
++                    mapping.madvise(mmap.MADV_RANDOM)
++        except BaseException:
++            self.close()
++            raise
++
++    def close(self) -> None:
++        for _, mapping, _ in self._regions:
++            mapping.close()
++        self._regions.clear()
++
++    def gather(self, ids: np.ndarray, stage: np.ndarray) -> None:
++        """Copy only owned rows. The destination already contains padding zeros."""
++        for region, mapping, offset in self._regions:
++            positions = np.flatnonzero((ids >= region.first) & (ids < region.end))
++            if positions.size:
++                local = ids[positions] - region.first
++                # Read-only strided views allocate metadata only. Advanced indexing
++                # copies at most a dispatch's selected rows, with no dtype cast.
++                rows = np.ndarray(
++                    (region.end - region.first, ROW_BYTES),
++                    dtype=np.uint8, buffer=mapping, offset=offset,
++                )
++                stage[positions] = rows[local]
+diff --git a/vllm/models/qwen4_exp/xpu/model_state.py b/vllm/models/qwen4_exp/xpu/model_state.py
+index deef4020427da3286d8a03a67af57e4e217abe11..8257fda50c53445510c4cde3176c10bf0ad1de5a 100644
+--- a/vllm/models/qwen4_exp/xpu/model_state.py
++++ b/vllm/models/qwen4_exp/xpu/model_state.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Model-runner state for Qwen4Exp PLE inputs (XPU, no host staging)."""
++# Modified for the Qwen4 XPU runtime.
++"""Model-runner state for Qwen4Exp PLE inputs (XPU)."""
+ 
+ from typing import Any
+ 
+@@ -13,6 +14,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+ from vllm.v1.worker.gpu.states import RequestState
+ 
++from .disk_ple import Qwen4ExpPLEXpuDiskEmbedding
++from .ngram_embedding import Qwen4ExpNGramEmbedding
++
+ 
+ class Qwen4ExpModelState(MambaHybridModelState):
+     """Add rollback-safe PLE n-gram context to the model inputs."""
+@@ -25,6 +29,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         device: torch.device,
+     ) -> None:
+         super().__init__(vllm_config, model, encoder_cache, device)
++        self.disk_ple_layers = tuple(
++            (layer, layer.ngram_embedding)
++            for layer in model.modules()
++            if isinstance(layer, Qwen4ExpNGramEmbedding)
++            and isinstance(layer.ngram_embedding, Qwen4ExpPLEXpuDiskEmbedding)
++        )
+         config = self.model_config.hf_text_config
+         self.uses_ngram_embedding = bool(config.ple_layer_ids)
+         if not self.uses_ngram_embedding:
+@@ -98,9 +108,21 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         query_start_loc[: num_reqs_padded + 1].copy_(input_batch.query_start_loc)
+         # Represent unused capacity as trailing zero-length requests.
+         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
++        ngram_context = self._prepare_ngram_context(input_batch, req_states)
++        if self.disk_ple_layers:
++            actual = input_batch.num_tokens
++            padded = input_batch.num_tokens_after_padding
++            for layer, embedding in self.disk_ple_layers:
++                if input_batch.is_dummy:
++                    embedding.prepare(None, 0, padded)
++                else:
++                    ids = layer.compute_ngram_ids(
++                        input_batch.input_ids[:actual], query_start_loc, ngram_context
++                    )
++                    embedding.prepare(ids, actual, padded)
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
++            ngram_context=ngram_context,
+         )
+         return model_inputs
+ 
+@@ -129,6 +151,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
+ 
+         ngram_context = self.ngram_context
+         ngram_context.fill_(self.ngram_eos_token_id)
++        for _, embedding in self.disk_ple_layers:
++            embedding.prepare(None, 0, num_tokens)
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+             ngram_context=ngram_context,
+diff --git a/vllm/models/qwen4_exp/xpu/ngram_embedding.py b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+index 9fc18839bedacdac17b3c1aa578a7576b70f012f..044b09a095d6639e146e8f779421d85046c2db5c 100644
+--- a/vllm/models/qwen4_exp/xpu/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+@@ -1,10 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Qwen4Exp n-gram embeddings on XPU: device-resident or pinned host (UVA).
+-
+-XPU copy of `nvidia/ngram_embedding.py`; Engram options other than
+-cpu_offload are rejected at init.
+-"""
++# Modified for the Qwen4 XPU runtime.
++"""Qwen4Exp n-gram embeddings on XPU."""
+ 
+ from collections.abc import Iterable
+ from typing import ClassVar
+@@ -35,6 +32,8 @@ from ..common.ngram_embedding import (
+     Qwen4ExpPLEUnquantizedEmbeddingMethod,
+ )
+ from ..common.ops.ple import ple_ngram_ids
++from .disk_ple import Qwen4ExpPLEXpuDiskEmbedding
++from .disk_ple_checkpoint import PARTS as DISK_PLE_PARTS
+ 
+ logger = init_logger(__name__)
+ 
+@@ -269,13 +268,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         if params_dtype is None:
+             params_dtype = torch.get_default_dtype()
+         engram_config = get_current_vllm_config().engram_config
+-        if engram_config is not None and (
+-            engram_config.peer_group_size or engram_config.disk_offload
+-        ):
+-            raise ValueError(
+-                "Qwen4Exp on XPU supports Engram cpu_offload only; peer_group_size "
+-                "and disk_offload are CUDA-only"
+-            )
++        if engram_config is not None and engram_config.peer_group_size:
++            raise ValueError("Qwen4Exp on XPU does not support Engram peer groups")
+         if engram_config is not None and engram_config.dp_shared_memory:
+             # EngramConfig enables this by default when data_parallel_size > 1.
+             raise ValueError(
+@@ -284,7 +278,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                 "'{\"dp_shared_memory\": false}'"
+             )
+         embedding_cls: type[Qwen4ExpPLEEmbedding] = Qwen4ExpPLEDeviceEmbedding
+-        if engram_config is not None and engram_config.cpu_offload:
++        if engram_config is not None and engram_config.disk_offload:
++            if self.split_ngram_parts != DISK_PLE_PARTS:
++                raise ValueError("XPU disk PLE requires the official FP8 checkpoint layout")
++            embedding_cls = Qwen4ExpPLEXpuDiskEmbedding
++        elif engram_config is not None and engram_config.cpu_offload:
+             if not is_uva_available():
+                 raise RuntimeError("Engram CPU offload on XPU requires UVA support")
+             embedding_cls = Qwen4ExpPLEXpuPinnedHostEmbedding
+@@ -460,7 +458,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+     ) -> torch.Tensor:
+         """Return full embeddings or a token shard after combining vocabulary owners."""
+         embedding = self.ngram_embedding
+-        if embedding.supports_prefetch:
++        if isinstance(embedding, Qwen4ExpPLEXpuDiskEmbedding):
++            embeddings = embedding.finalize_prefetch(input_ids.shape[0]).flatten(-2)
++        elif embedding.supports_prefetch:
+             # Prefetch contains full tokens even when hidden states are sharded.
+             embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
+         else:
+diff --git a/vllm/models/qwen4_exp/xpu/ple_avesed_headers.json b/vllm/models/qwen4_exp/xpu/ple_avesed_headers.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc63e75c353cd85444c51fdad899018304d3068d
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ple_avesed_headers.json
+@@ -0,0 +1,46 @@
++{
++  "ngram-extra-model-00011-of-00033.safetensors": [
++    1280030008,
++    "b56abd1606fb7ec2ffcf525843f8bc260148765a94f48d2d8672aba31a6f91e3"
++  ],
++  "ngram-model-00001-of-00033.safetensors": [
++    1920045114,
++    "6078ed8a647e9c89bca0d02191e171fc5cc1cf7f0864410659ac2510d036ec72"
++  ],
++  "ngram-model-00002-of-00033.safetensors": [
++    1920044992,
++    "83f47d323b9a8783ae5a7b1a4a78107c1a78f874ee013a60e1289b040fdaeee8"
++  ],
++  "ngram-model-00003-of-00033.safetensors": [
++    1920044992,
++    "061fc272a82632091110db39a16f96901cdada1f54fd3ca3fb244e1db9533502"
++  ],
++  "ngram-model-00004-of-00033.safetensors": [
++    1920044992,
++    "0060132eab2a200963969fa1ca291de0309ffff4cc83b52233e605ea7710a124"
++  ],
++  "ngram-model-00005-of-00033.safetensors": [
++    1920044992,
++    "f0f330cd04542cb6de725800a9bb73dc9cc3e042ca7b48657f767948f474acce"
++  ],
++  "ngram-model-00006-of-00033.safetensors": [
++    1920044992,
++    "59323f8d10af257ec96c6d9300bc929d1220b33c5d6758deb22bf3006fd41d25"
++  ],
++  "ngram-model-00007-of-00033.safetensors": [
++    1920044992,
++    "da8cedc195a36002d3a4b230876ac54837107dd698c8ebea829168233f56798a"
++  ],
++  "ngram-model-00008-of-00033.safetensors": [
++    1920044992,
++    "bd731b181a2b82e8873c4aca71ed172ae620765731b2266416bc234dc2727ca8"
++  ],
++  "ngram-model-00009-of-00033.safetensors": [
++    1920045000,
++    "5fad9d5f6f44db48616ee2d0ad95f56d7901572642a4751ddac69503d35b0998"
++  ],
++  "ngram-model-00010-of-00033.safetensors": [
++    1920045000,
++    "53d143a9e6c639ac8aeb62719d6b3949ab81f9a583dcb36a6e3cec61d0f048ce"
++  ]
++}
+diff --git a/vllm/models/qwen4_exp/xpu/ple_fp8_headers.json b/vllm/models/qwen4_exp/xpu/ple_fp8_headers.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..cace9e756ecfd16af5fd53bf2fe7deb786c830a8
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ple_fp8_headers.json
+@@ -0,0 +1,46 @@
++{
++  "model-00001-of-00033.safetensors": [
++    1920045114,
++    "6078ed8a647e9c89bca0d02191e171fc5cc1cf7f0864410659ac2510d036ec72"
++  ],
++  "model-00002-of-00033.safetensors": [
++    1920044992,
++    "83f47d323b9a8783ae5a7b1a4a78107c1a78f874ee013a60e1289b040fdaeee8"
++  ],
++  "model-00003-of-00033.safetensors": [
++    1920044992,
++    "061fc272a82632091110db39a16f96901cdada1f54fd3ca3fb244e1db9533502"
++  ],
++  "model-00004-of-00033.safetensors": [
++    1920044992,
++    "0060132eab2a200963969fa1ca291de0309ffff4cc83b52233e605ea7710a124"
++  ],
++  "model-00005-of-00033.safetensors": [
++    1920044992,
++    "f0f330cd04542cb6de725800a9bb73dc9cc3e042ca7b48657f767948f474acce"
++  ],
++  "model-00006-of-00033.safetensors": [
++    1920044992,
++    "59323f8d10af257ec96c6d9300bc929d1220b33c5d6758deb22bf3006fd41d25"
++  ],
++  "model-00007-of-00033.safetensors": [
++    1920044992,
++    "da8cedc195a36002d3a4b230876ac54837107dd698c8ebea829168233f56798a"
++  ],
++  "model-00008-of-00033.safetensors": [
++    1920044992,
++    "bd731b181a2b82e8873c4aca71ed172ae620765731b2266416bc234dc2727ca8"
++  ],
++  "model-00009-of-00033.safetensors": [
++    1920045000,
++    "5fad9d5f6f44db48616ee2d0ad95f56d7901572642a4751ddac69503d35b0998"
++  ],
++  "model-00010-of-00033.safetensors": [
++    1920045000,
++    "53d143a9e6c639ac8aeb62719d6b3949ab81f9a583dcb36a6e3cec61d0f048ce"
++  ],
++  "model-00011-of-00033.safetensors": [
++    1841239424,
++    "e688cc590c40cd6733a2a91e1a2ed70cfa25e5f16a9281b526517d07b71c48e4"
++  ]
++}
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index 90c6bcee83874ed87602c3ed3a4132f32141a80f..b815bff7538dc5b6b4a1f2ab97580715684e8702 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING
+@@ -109,6 +110,7 @@ class InputBatch:
+ 
+     # [num_reqs] only populated for non-dummy pipeline-parallel batches.
+     max_seq_len_np: np.ndarray | None = None
++    is_dummy: bool = False
+ 
+     # Longest query the batch may contain. Set when a cudagraph descriptor promises
+     # a query length this batch's own split does not reach, so attention metadata
+@@ -232,6 +234,7 @@ class InputBatch:
+             is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
+             has_prefill=False,
+             max_seq_len_np=None,
++            is_dummy=True,
+             decode_graph_eligible=True,
+             input_ids=input_ids,
+             positions=positions,

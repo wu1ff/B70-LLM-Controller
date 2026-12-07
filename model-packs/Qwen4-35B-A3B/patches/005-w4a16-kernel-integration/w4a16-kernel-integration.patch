@@ -1,0 +1,349 @@
+diff --git a/vllm_xpu_kernels/fused_moe_interface.py b/vllm_xpu_kernels/fused_moe_interface.py
+index 015748e33f3b34d4f54ee9948675ab351539ac07..fabe3bee513961cfd06953f5c51ceecdfd56e8b8 100755
+--- a/vllm_xpu_kernels/fused_moe_interface.py
++++ b/vllm_xpu_kernels/fused_moe_interface.py
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Modified for the Qwen4 XPU runtime.
++import logging
+ import os
+ from typing import Callable, Optional
+ 
+@@ -26,6 +28,45 @@ NATIVE_MXFP8_ENV = "VLLM_XPU_FUSED_MOE_NATIVE_MXFP8"
+ NATIVE_BLOCK_FP8_ENV = "VLLM_XPU_FUSED_MOE_NATIVE_BLOCK_FP8"
+ 
+ 
++# small-row group-32 W4A16 grouped GEMM (libqwen4_w4a16_grouped.so). Per output the
++# arithmetic is the vendor xe_2 INT4 mainloop unchanged: signed-nibble decode
++# to BF16, BF16 x FP32 group-scale multiply rounded to BF16, the same DPAS atom
++# and 32-wide K tiles accumulated in FP32 in K order, BF16 epilogue. The tile
++# shape, a static tile schedule over an SLM-staged expert/tile prefix (no
++# work-stealing atomic), a register-pipelined K loop without the per-tile
++# work-group barrier, and paired 32-bit scale loads differ, so outputs are
++# bit-identical to the vendor kernel. Decode/verify batches only; prefill keeps
++# the vendor kernel. QWEN4_XPU_W4A16_GROUPED_MAX_ROUTES=0 restores the vendor path.
++_W4A16_UP_VARIANT = int(os.environ.get("QWEN4_XPU_W4A16_UP_VARIANT", "213"))
++_W4A16_DOWN_VARIANT = int(os.environ.get("QWEN4_XPU_W4A16_DOWN_VARIANT", "213"))
++_W4A16_GROUPED_MAX_ROUTES = int(os.environ.get("QWEN4_XPU_W4A16_GROUPED_MAX_ROUTES", "256"))
++_W4A16_GROUPED_LOADED = None
++from . import qwen4_w4a16
++_W4A16_ROUTED = os.environ.get("QWEN4_XPU_W4A16_ROUTED", "1") == "1"
++_W4A16_PREFILL = os.environ.get("QWEN4_XPU_W4A16_PREFILL", "1") == "1"
++
++
++def _w4a16_grouped_eligible(moe, num_moe_inputs, act_scale, bias, a, w, s) -> bool:
++    global _W4A16_GROUPED_LOADED
++    if (_W4A16_GROUPED_MAX_ROUTES <= 0 or num_moe_inputs > _W4A16_GROUPED_MAX_ROUTES
++            or not moe.is_int4 or not moe._uses_xe2
++            or act_scale is not None or bias is not None
++            or a.dtype != torch.bfloat16 or w.dtype != torch.int8
++            or s is None or s.dtype != torch.bfloat16 or s.dim() != 3
++            or w.dim() != 3 or s.shape[2] * 32 != w.shape[2] * 2
++            or s.shape[2] % 2 != 0):
++        return False
++    if _W4A16_GROUPED_LOADED is None:
++        try:
++            torch.ops.load_library(
++                os.path.join(os.path.dirname(__file__), "libqwen4_w4a16_grouped.so"))
++            _W4A16_GROUPED_LOADED = True
++        except Exception:  # pragma: no cover - fall back to the vendor kernel
++            logging.getLogger(__name__).exception("W4A16 library unavailable")
++            _W4A16_GROUPED_LOADED = False
++    return _W4A16_GROUPED_LOADED
++
++
+ def _is_env_enabled(env_name: str, default: str = "0") -> bool:
+     value = os.environ.get(env_name, default).strip().upper()
+     return value in ("1", "ON", "TRUE", "YES", "Y")
+@@ -475,6 +516,18 @@ class XpuFusedMoe:
+     ):
+         num_rows, hidden_size = hidden_states.shape
+         num_moe_inputs = self.n_experts_per_token * num_rows
++        w4a16_eligible = ((_W4A16_ROUTED or _W4A16_PREFILL) and a1q_scale is None and
++                  a2_scale is None and expert_map is None and
++                  activation_hook is None and output_hook is None and
++                  output.dtype == hidden_states.dtype and topk_weights.is_contiguous() and
++                  qwen4_w4a16.compatible(self,hidden_states,topk_ids))
++        if w4a16_eligible and _W4A16_ROUTED and num_rows in (8,16,24,32,48,64):
++            qwen4_w4a16.load("routed")
++            up = 2 if self.inter_size == 256 else (8 if num_rows == 16 else 4)
++            qwen4_w4a16.routed(self,hidden_states,topk_ids,topk_weights,output,up,4)
++            return
++        up_variant = qwen4_w4a16.prefill_variant(self,num_rows,True) if w4a16_eligible and _W4A16_PREFILL else 0
++        down_variant = qwen4_w4a16.prefill_variant(self,num_rows,False) if w4a16_eligible and _W4A16_PREFILL else 0
+         act_quant = a1q_scale is not None
+         # Per-tensor fp8 uses a single global scalar that is invariant under
+         # the row permutation/duplication, so it is passed straight through
+@@ -572,17 +625,27 @@ class XpuFusedMoe:
+         # remapped_scales is already in the layout the GEMM expects (mx
+         # recipes get the padded MN-major surface straight out of remap).
+         gemm1_act_scale = a1q_scale if per_tensor_scale else remapped_scales
+-        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+-            ptr_A=remapped_hidden_states,
+-            ptr_A_scale=gemm1_act_scale,
+-            ptr_B=self.w13,
+-            ptr_B_scale=self.gemm1_wei_scales,
+-            ptr_bias=self.w13_bias,
+-            ptr_D=gemm1_output,
+-            rows_per_expert=rows_per_expert,
+-            N=2 * self.inter_size,
+-            K=gemm_hidden_size,
+-            num_experts=self.num_experts)
++        if up_variant:
++            qwen4_w4a16.project(up_variant,remapped_hidden_states,self.w13,self.gemm1_wei_scales,gemm1_output,rows_per_expert)
++        elif _w4a16_grouped_eligible(self, num_moe_inputs, gemm1_act_scale,
++                           self.w13_bias, remapped_hidden_states, self.w13,
++                           self.gemm1_wei_scales):
++            torch.ops.qwen4_w4a16_grouped.moe_w4a16(
++                remapped_hidden_states, self.w13, self.gemm1_wei_scales,
++                gemm1_output, rows_per_expert, 2 * self.inter_size,
++                gemm_hidden_size, self.num_experts, _W4A16_UP_VARIANT)
++        else:
++            torch.ops._xpu_C.cutlass_grouped_gemm_interface(
++                ptr_A=remapped_hidden_states,
++                ptr_A_scale=gemm1_act_scale,
++                ptr_B=self.w13,
++                ptr_B_scale=self.gemm1_wei_scales,
++                ptr_bias=self.w13_bias,
++                ptr_D=gemm1_output,
++                rows_per_expert=rows_per_expert,
++                N=2 * self.inter_size,
++                K=gemm_hidden_size,
++                num_experts=self.num_experts)
+ 
+         if activation_hook is not None:
+             activation_hook(gemm1_output, unpermuted_row_to_permuted_row)
+@@ -648,17 +711,28 @@ class XpuFusedMoe:
+                 "mx activation scales must come from the fused layout path"
+         else:
+             gemm2_act_scale = None
+-        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+-            ptr_A=act_output,
+-            ptr_A_scale=gemm2_act_scale,
+-            ptr_B=self.w2,
+-            ptr_B_scale=self.gemm2_wei_scales,
+-            ptr_bias=self.w2_bias,
+-            ptr_D=gemm2_output,
+-            rows_per_expert=rows_per_expert,
+-            N=gemm_hidden_size,
+-            K=self.inter_size * self.inter_size_scale,
+-            num_experts=self.num_experts)
++        if down_variant:
++            qwen4_w4a16.project(down_variant,act_output,self.w2,self.gemm2_wei_scales,gemm2_output,rows_per_expert)
++        elif _w4a16_grouped_eligible(self, num_moe_inputs, gemm2_act_scale,
++                           self.w2_bias, act_output, self.w2,
++                           self.gemm2_wei_scales):
++            torch.ops.qwen4_w4a16_grouped.moe_w4a16(
++                act_output, self.w2, self.gemm2_wei_scales, gemm2_output,
++                rows_per_expert, gemm_hidden_size,
++                self.inter_size * self.inter_size_scale, self.num_experts,
++                _W4A16_DOWN_VARIANT)
++        else:
++            torch.ops._xpu_C.cutlass_grouped_gemm_interface(
++                ptr_A=act_output,
++                ptr_A_scale=gemm2_act_scale,
++                ptr_B=self.w2,
++                ptr_B_scale=self.gemm2_wei_scales,
++                ptr_bias=self.w2_bias,
++                ptr_D=gemm2_output,
++                rows_per_expert=rows_per_expert,
++                N=gemm_hidden_size,
++                K=self.inter_size * self.inter_size_scale,
++                num_experts=self.num_experts)
+ 
+         if output_hook is not None:
+             output_hook(gemm2_output, act_output,
+diff --git a/vllm_xpu_kernels/qwen4_w4a16.py b/vllm_xpu_kernels/qwen4_w4a16.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b16d5a888e89376289057f5d827f84a40f2b6c55
+--- /dev/null
++++ b/vllm_xpu_kernels/qwen4_w4a16.py
+@@ -0,0 +1,188 @@
++import torch
++from pathlib import Path
++import os
++from functools import lru_cache
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _max(a, b):
++    return tl.maximum(a, b)
++
++
++@triton.jit
++def _queue(ID, META, SRC, REV, E: tl.constexpr, R: tl.constexpr, LANES: tl.constexpr):
++    i = tl.arange(0, LANES)
++    e = tl.load(ID + i, i < R, E)
++    valid = (e >= 0) & (e < E)
++    key = tl.sort(tl.where(valid, e, E).to(tl.int32) * LANES + i, descending=False)
++    ex = key // LANES
++    orig = key % LANES
++    prev = tl.gather(ex, tl.maximum(i - 1, 0), 0)
++    new = (i == 0) | (ex != prev)
++    start = tl.associative_scan(tl.where(new, i, 0), 0, _max)
++    tile = ((i - start) % 8 == 0) & (ex < E)
++    nt = tl.sum(tile.to(tl.int32), 0)
++    gid = tl.cumsum(tile.to(tl.int32), 0) - 1
++    tl.store(META + gid, ex, tile)
++    tl.store(META + R + 1 + gid, i, tile)
++    tl.store(META + R + 1 + nt, tl.sum((ex < E).to(tl.int32), 0))
++    tl.store(META + 2 * (R + 1), nt)
++    tl.store(SRC + i, orig // 8, i < R)
++    tl.store(REV + orig, tl.where(ex < E, i, -1), orig < R)
++
++
++@triton.jit
++def _remap(X, SRC, A, H: tl.constexpr):
++    row = tl.program_id(0)
++    t = tl.load(SRC + row)
++    h = tl.arange(0, H)
++    tl.store(A + row * H + h, tl.load(X + t * H + h))
++
++
++# The reference-order profile still consumes the original eight activations
++# directly at C1. It finishes the full K chain before rounding each output.
++_REFERENCE_ORDER = os.getenv("QWEN4_XPU_MOE_REFERENCE_ORDER", "0") == "1"
++
++def routed(moe, x, ids, weights, out, up, down, shared=None, gate=None):
++    r = x.shape[0] * 8
++    meta = torch.empty(2 * (r + 1) + 1, dtype=torch.int32, device=x.device)
++    src = torch.empty(r, dtype=torch.int32, device=x.device)
++    rev = torch.empty_like(ids, dtype=torch.int32)
++    _queue[(1,)](
++        ids, meta, src, rev, moe.num_experts, r, triton.next_power_of_2(r), num_warps=4
++    )
++    rows = x.shape[0]
++    a = x
++    if rows != 8:
++        a = x.new_empty(r, x.shape[1])
++        _remap[(r,)](x, src, a, x.shape[1], num_warps=4)
++    mid = x.new_empty(r, moe.inter_size)
++    d = x.new_empty(r, x.shape[1])
++    if rows <= 32:
++        load_routed_extension("gate")
++        split = 1 if _REFERENCE_ORDER else (4 if rows <= 16 else 2)
++        groups = (4 if rows <= 16 else 2) if _REFERENCE_ORDER else 1
++        torch.ops.qwen4_w4a16_gate.gate(
++            a, moe.w13, moe.gemm1_wei_scales, mid, meta, src, groups, split, rows == 8
++        )
++        op = torch.ops.qwen4_w4a16_routed.gemm
++    else:
++        load_routed_extension("medium")
++        op = torch.ops.qwen4_w4a16_routed_medium.gemm
++        op(
++            a,
++            moe.w13,
++            moe.gemm1_wei_scales,
++            mid,
++            meta,
++            True,
++            2 if moe.inter_size == 256 else 4,
++        )
++    op(mid, moe.w2, moe.gemm2_wei_scales, d, meta, False, down)
++    if shared is None:
++        torch.ops._moe_C.moe_gather(out, d, weights, rev, moe.num_experts)
++    else:
++        from vllm.models.qwen4_exp.xpu.ops.moe_shared_epilogue import gather_shared
++
++        gather_shared[(rows, 2048 // 128)](
++            d, rev, weights, shared, gate, out, 2048, 128, num_warps=4
++        )
++
++
++@lru_cache(maxsize=2)
++def load_routed_extension(name):
++    library = {
++        "gate": "libqwen4_w4a16_gate.so",
++        "medium": "libqwen4_w4a16_routed_medium.so",
++    }[name]
++    torch.ops.load_library(str(Path(__file__).with_name(library)))
++
++
++@lru_cache(maxsize=2)
++def load(name):
++    library = {
++        "routed": "libqwen4_w4a16_routed.so",
++        "prefill": "libqwen4_w4a16_prefill.so",
++    }[name]
++    torch.ops.load_library(str(Path(__file__).with_name(library)))
++
++
++def compatible(moe, x, ids):
++    return (
++        moe.is_int4
++        and moe._uses_xe2
++        and moe.num_experts == 256
++        and moe.expert_map is None
++        and moe.n_experts_per_token == 8
++        and moe.w13_bias is None
++        and moe.w2_bias is None
++        and moe.gemm1_clamp_limit is None
++        and moe.activation == "silu"
++        and x.is_xpu
++        and x.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and x.shape[1] == 2048
++        and moe.inter_size in (128, 256)
++        and ids.shape == (x.shape[0], 8)
++        and ids.is_contiguous()
++        and ids.dtype in (torch.int32, torch.int64)
++        and moe.w13.dtype == moe.w2.dtype == torch.int8
++        and moe.gemm1_wei_scales.dtype == moe.gemm2_wei_scales.dtype == torch.bfloat16
++        and moe.gemm1_wei_scales.shape[-1] == 64
++        and moe.gemm2_wei_scales.shape[-1] * 32 == moe.inter_size
++    )
++
++
++def prefill_variant(moe, rows, up):
++    if rows <= 32 or rows > 512:
++        return 0
++    if up:
++        if rows <= 64:
++            return 213
++        return 1608 if rows <= (256 if moe.inter_size == 128 else 128) else 0
++    if rows <= 128:
++        return 1608
++    return 3208 if moe.inter_size == 128 or rows > 256 else 3204
++
++
++@lru_cache(maxsize=1)
++def _load_grouped_w4a16():
++    torch.ops.load_library(str(Path(__file__).with_name("libqwen4_w4a16_grouped.so")))
++
++
++def project(variant, a, w, s, out, counts):
++    if variant == 213:
++        _load_grouped_w4a16()
++        torch.ops.qwen4_w4a16_grouped.moe_w4a16(
++            a, w, s, out, counts, out.shape[1], a.shape[1], w.shape[0], 213
++        )
++        return
++    load("prefill")
++    torch.ops.qwen4_w4a16_prefill.moe_w4a16(
++        a, w, s, out, counts, out.shape[1], a.shape[1], w.shape[0], variant
++    )
++
++
++def routed_queued(moe, x, meta, src, rev, weights, out, down, act, wd, gate):
++    """routed experts from a prebuilt queue, then the fused shared epilogue."""
++    rows = x.shape[0]
++    r = rows * 8
++    a = x
++    if rows != 8:
++        a = x.new_empty(r, x.shape[1])
++        _remap[(r,)](x, src, a, x.shape[1], num_warps=4)
++    mid = x.new_empty(r, moe.inter_size)
++    d = x.new_empty(r, x.shape[1])
++    load_routed_extension("gate")
++    split = 1 if _REFERENCE_ORDER else (4 if rows <= 16 else 2)
++    groups = (4 if rows <= 16 else 2) if _REFERENCE_ORDER else 1
++    torch.ops.qwen4_w4a16_gate.gate(a, moe.w13, moe.gemm1_wei_scales, mid, meta, src, groups, split, rows == 8)
++    torch.ops.qwen4_w4a16_routed.gemm(mid, moe.w2, moe.gemm2_wei_scales, d, meta, False, down)
++    from vllm.models.qwen4_exp.xpu.ops.moe_route_epilogue import epilogue
++    epilogue(d, rev, weights, act, wd, gate, out)
++
++
++def compatible_shape(moe, x):
++    """`compatible` without a routing tensor (ids are int32 [rows, 8])."""
++    return compatible(moe, x, torch.empty((x.shape[0], 8), dtype=torch.int32, device="meta"))

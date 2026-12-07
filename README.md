@@ -16,6 +16,7 @@ Controller version: **1.0.2**.
 | [Qwen3.6-35B-A3B](model-packs/Qwen3.6-35B-A3B/README.md) | FP8 / INT4 | Base, DFlash |
 | [Qwen3.8 Flash-Next — vLLM DFlash2 (v6)](model-packs/Qwen3.8-Flash-Next-vLLM/) | Intel AutoRound W4A16 | DFlash2 — 7 proposals, 4× B70, 262,144-token context |
 | [Qwen3.8 Flash-Next — SGLang DFlash2](model-packs/Qwen3.8-Flash-Next-SGLang/) | Intel AutoRound W4A16 | DFlash2 — 7 proposals, 4× B70, 262,144-token context |
+| [Qwen4-35B-A3B](model-packs/Qwen4-35B-A3B/README.md) | INT4 W4A16 | DFlash2 — 7 proposals, 2× or 4× B70, 1,048,576-token context |
 
 Mode availability depends on the checkpoint, card count, and context. Each linked pack README describes its qualified profiles and any additional storage or runtime requirements.
 

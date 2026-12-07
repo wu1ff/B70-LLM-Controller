@@ -1,0 +1,2197 @@
+diff --git a/vllm/_xpu_ops.py b/vllm/_xpu_ops.py
+index 20f188b57e24eb57a2f95b2d19fca64f492c8f44..32f75f61853bb3bfb09dff47651cfb820f8f9202 100644
+--- a/vllm/_xpu_ops.py
++++ b/vllm/_xpu_ops.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ import functools
+ from collections.abc import Callable
+@@ -178,6 +179,32 @@ def _fused_add_nemotron_layer_norm_impl(
+ SYCL_GDN_CHECKPOINT_ALIGNMENT = 64
+ 
+ 
++_SPEC_GDN_CONV = None
++
++
++def _spec_gdn_conv_available() -> bool:
++    """GDN spec conv build (vllm_xpu_kernels/libqwen4_spec_gdn.so)."""
++    global _SPEC_GDN_CONV
++    if _SPEC_GDN_CONV is None:
++        import os
++
++        _SPEC_GDN_CONV = False
++        if os.environ.get("QWEN4_XPU_SPEC_GDN_CONV", "1") != "0":
++            try:
++                import vllm_xpu_kernels
++
++                torch.ops.load_library(
++                    os.path.join(
++                        os.path.dirname(vllm_xpu_kernels.__file__),
++                        "libqwen4_spec_gdn.so",
++                    )
++                )
++                _SPEC_GDN_CONV = True
++            except Exception:
++                _SPEC_GDN_CONV = False
++    return _SPEC_GDN_CONV
++
++
+ def _gdn_attention_core_xpu_impl(
+     core_attn_out: torch.Tensor,
+     z: torch.Tensor,
+@@ -250,6 +277,49 @@ def _gdn_attention_core_xpu_impl(
+             ),
+         }
+ 
++    if (
++        num_spec_decodes > 0
++        and num_prefills == 0
++        and num_decodes == 0
++        and spec_token_indx is not None
++        and checkpoint is None
++        and _spec_gdn_conv_available()
++    ):
++        # pure speculative-verify batch. The same two stages
++        # gdn_attention runs for its spec path: the conv stage from the
++        # decomposition-tuned build (one feature per work-item, identical
++        # per-feature arithmetic) and the vendor delta-rule stage.
++        packed = getattr(self, "_joined_qkvz_ba_weight", None) is not None and not projected_states_qkvz.is_contiguous()
++        conv = torch.ops.qwen4_packed_gdn.causal_conv1d_spec if packed else torch.ops.qwen4_spec_gdn.causal_conv1d_spec
++        q, k, v, b, a = conv(
++            z, projected_states_qkvz, projected_states_ba,
++            self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim,
++            self.kv_cache[0], conv_weights, self.conv1d.bias, self.activation,
++            num_prefills, num_decodes, num_spec_decodes,
++            spec_query_start_loc, spec_token_indx, spec_state_indices_tensor,
++            num_accepted_tokens, num_actual_tokens, self.tp_size,
++            not self.gqa_interleaved_layout,
++        )
++        if (getattr(self, "_joined_qkvz_ba_weight", None) is not None and self.kv_cache[1].dtype == torch.float32 and spec_state_indices_tensor.is_contiguous()
++                and spec_state_indices_tensor.shape[1] == 8 and self.head_k_dim == self.head_v_dim == 128
++                and ((self.tp_size == 2 and num_spec_decodes in (1,2)) or
++                     (self.tp_size == 4 and num_spec_decodes == 2))):
++            torch.ops.qwen4_gdn_recurrence.recur(core_attn_out,q,k,v,b,a,self.A_log,self.dt_bias,self.kv_cache[1],
++                                         spec_query_start_loc,spec_token_indx,spec_state_indices_tensor,
++                                         num_accepted_tokens,64,2)
++            return
++        torch.ops._xpu_C.gated_delta_rule_spec(
++            core_attn_out, q, k, v, b, a, self.num_v_heads, self.head_v_dim,
++            self.A_log, self.dt_bias, self.kv_cache[1],
++            num_prefills, num_decodes, num_spec_decodes,
++            spec_query_start_loc, spec_token_indx, spec_state_indices_tensor,
++            num_accepted_tokens, num_actual_tokens, self.tp_size,
++        )
++        return
++
++    # Small mixed/prefill rows can also come from the joined projection.
++    projected_states_qkvz = projected_states_qkvz.contiguous()
++    projected_states_ba = projected_states_ba.contiguous()
+     torch.ops._xpu_C.gdn_attention(
+         core_attn_out,
+         z,
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index cef74de9661f30a05897aaba36ef5a0f5b8521fd..0f2c82bb3f9502e5cfaa200dee743046889c5b91 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ from abc import abstractmethod
+ from collections.abc import Callable, Iterable
+@@ -48,6 +49,7 @@ from vllm.model_executor.parameter import (
+ from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+ from vllm.platforms import current_platform
+ 
++_INPLACE_ALL_REDUCE = __import__("os").getenv("QWEN4_XPU_INPLACE_ALL_REDUCE", "1") == "1"
+ logger = init_logger(__name__)
+ 
+ WEIGHT_LOADER_V2_SUPPORTED = [
+@@ -1885,7 +1887,22 @@ class RowParallelLinear(LinearBase):
+         output_parallel = apply_flattened(apply, input_parallel)
+ 
+         if self.reduce_results and self.tp_size > 1:
+-            output = tensor_model_parallel_all_reduce(output_parallel)
++            if (
++                _INPLACE_ALL_REDUCE
++                and output_parallel.is_xpu
++                and output_parallel.is_contiguous()
++                and not envs.VLLM_BATCH_INVARIANT
++            ):
++                # the GEMM output is a private temporary; reduce it in
++                # place instead of cloning it first.
++                from vllm.distributed.parallel_state import get_tp_group
++
++                torch.distributed.all_reduce(
++                    output_parallel, group=get_tp_group().device_group
++                )
++                output = output_parallel
++            else:
++                output = tensor_model_parallel_all_reduce(output_parallel)
+         else:
+             output = output_parallel
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 8a69f8a8835444f1aa1b7a69c2507d90aaa787ab..a94207664c7ece699add10dc0c27066812cd8a84 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Inference-only Qwen3-Next/Qwen3.5 model."""
+ 
+ import functools
+@@ -1709,8 +1710,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         # ============================================================
+         # Part 1: Input Projection
+         # ============================================================
+-        projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+-        projected_states_ba, _ = self.in_proj_ba(hidden_states)
++        packed = getattr(self, "_joined_qkvz_ba_weight", None)
++        if packed is not None and num_tokens in (8, 16, 24, 32):
++            projected = torch.nn.functional.linear(hidden_states, packed)
++            projected_states_qkvz, projected_states_ba = projected.split(
++                (self.in_proj_qkvz.weight.shape[0], self.in_proj_ba.weight.shape[0]), dim=1)
++        else:
++            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
++            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+ 
+         # ============================================================
+         # Part 2: Core Attention
+diff --git a/vllm/models/qwen4_exp/xpu/hyperconnection.py b/vllm/models/qwen4_exp/xpu/hyperconnection.py
+index 5d642b42422027cae2398ec2dd455a9a4c9ff0e5..8a8f06400c71665f41f58d23187661f8449d00e3 100644
+--- a/vllm/models/qwen4_exp/xpu/hyperconnection.py
++++ b/vllm/models/qwen4_exp/xpu/hyperconnection.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """HyperConnection (Gated Residual) utilities — XPU model variant.
+ 
+ Implements the HyperConnection residual scheme proposed in
+@@ -22,7 +23,16 @@ Typical usage inside a transformer decoder layer::
+     )
+ """
+ 
++import os
+ import torch
++from functools import lru_cache
++from pathlib import Path
++from .ops.hc_split_down import run as split_down
++
++
++@lru_cache(maxsize=1)
++def _load_native_hc():
++    torch.ops.load_library(str(Path(__file__).parent / "ops" / "libqwen4_hyperconnection.so"))
+ from torch import nn
+ 
+ import vllm.envs as envs
+@@ -78,6 +88,8 @@ class GatedResidual(nn.Module):
+         self.hc_count = config.hc_count
+         self.hidden_size = config.hidden_size
+         self.use_combine = use_combine
++        self.native_hc = os.getenv("QWEN4_XPU_NATIVE_HC", "1") == "1"
++        self.split_down = os.getenv("QWEN4_XPU_HC_SPLIT_DOWN", "1") == "1" and not envs.VLLM_BATCH_INVARIANT
+ 
+         norm_size = (
+             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
+@@ -141,7 +153,38 @@ class GatedResidual(nn.Module):
+         if not self.use_combine:
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+-        down_and_injection = self.input_mix_weight_down_block_inject(xn)
++        proj = self.input_mix_weight_down_block_inject
++        if (
++            self.split_down
++            and type(proj) is MergedColumnParallelLinear
++            and self.hc_lowrank == 256
++            and self.hc_count == 4
++            and xn.is_contiguous()
++            and xn.dtype == torch.bfloat16
++            and xn.is_xpu
++            and proj.weight.shape == (272, 8192)
++            and proj.weight.is_contiguous()
++            and 1 <= xn.shape[0] <= 32
++        ):
++            if self.native_hc:
++                _load_native_hc()
++                m = xn.shape[0]
++                low = xn.new_empty(m, 256)
++                injection = xn.new_empty(m, 4)
++                torch.ops.qwen4_hyperconnection.down(xn, proj.weight, low, injection, 8)
++                return low, injection
++            small = xn.shape[0] <= 16
++            return split_down(
++                xn,
++                proj.weight,
++                8 if small else 16,
++                272,
++                False,
++                16 if small else 32,
++                64 if small else 128,
++                2 if small else 4,
++            )
++        down_and_injection = proj(xn)
+         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
+         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+         return hc_silu(lowrank, self.hc_count), injection
+@@ -151,6 +194,25 @@ class GatedResidual(nn.Module):
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         # 512 rows: the NVIDIA cutover, not re-tuned on XPU.
++        if (
++            self.native_hc
++            and self.split_down
++            and not lora
++            and xn.is_xpu
++            and xn.dtype == torch.bfloat16
++            and xn.is_contiguous()
++            and lowrank.is_contiguous()
++            and 1 <= xn.shape[0] <= 32
++            and self.hc_count == 4
++            and self.input_mix_weight_up.weight.shape == (8192, 256)
++            and self.input_mix_weight_up.weight.is_contiguous()
++        ):
++            _load_native_hc()
++            output = xn.new_empty(xn.shape[0], 2048)
++            torch.ops.qwen4_hyperconnection.upmix(
++                lowrank, self.input_mix_weight_up.weight, xn, output
++            )
++            return output
+         if not lora and self._use_hc_up_gate_mix_triton and xn.shape[0] >= 512:
+             return hc_up_gate_mix_triton(lowrank, xn, self.input_mix_weight_up.weight)
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+diff --git a/vllm/models/qwen4_exp/xpu/model.py b/vllm/models/qwen4_exp/xpu/model.py
+index 95cdb2a5a4b71b7a300646f364ebaa2b116ac506..4c71b2200ff3e5708eac7e54fc687b1b547265b8 100644
+--- a/vllm/models/qwen4_exp/xpu/model.py
++++ b/vllm/models/qwen4_exp/xpu/model.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Inference-only Qwen4Exp model (XPU).
+ 
+ XPU copy of `nvidia/model.py`.
+@@ -34,11 +35,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -87,6 +90,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+ from ..common.hyperconnection import is_hc_sequence_parallel_enabled
++from .disk_ple_checkpoint import PREFIX as DISK_PLE_PREFIX, PARTS as DISK_PLE_PARTS
+ from .hyperconnection import (
+     GatedResidual,
+     HyperConnectionConfig,
+@@ -192,6 +196,74 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
+         config = vllm_config.model_config.hf_text_config
+         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+ 
++    _packed_shared_weights = None
++
++    def pack_shared_weights(self):
++        from vllm.distributed.parallel_state import get_tp_group
++        from vllm import envs
++
++        shared = self.shared_expert
++        if (
++            self.is_sequence_parallel
++            or shared is None
++            or self.enable_eplb
++            or self.is_fused_shared_expert_enabled
++            or envs.VLLM_BATCH_INVARIANT
++            or self.experts._fused_output_is_reduced
++            or self.experts.moe_config.is_lora_enabled
++            or self.experts.moe_config.use_ep
++            or self.experts.moe_config.skip_final_all_reduce
++            or self.experts.routed_scaling_factor != 1.0
++            or self.experts.routed_output_transform is not None
++            or self.experts.routed_input_transform is not None
++        ):
++            return False
++        group = get_tp_group()
++        gate, up, down, scalar = (
++            self.gate.weight,
++            shared.gate_up_proj.weight,
++            shared.down_proj.weight,
++            self.shared_expert_gate.weight,
++        )
++        if (
++            group.world_size not in (2, 4)
++            or gate.shape != (256, 2048)
++            or scalar.shape != (1, 2048)
++            or any(w.dtype != torch.bfloat16 for w in (gate, up, down, scalar))
++        ):
++            return False
++        if self.replicate_shared_expert:
++            width = 512 // group.world_size
++            lo = group.rank_in_group * width
++            up = torch.cat((up[lo : lo + width], up[512 + lo : 512 + lo + width]))
++            down = down[:, lo : lo + width].contiguous()
++        if down.shape != (2048, 512 // group.world_size) or up.shape != (
++            2 * down.shape[1],
++            2048,
++        ):
++            return False
++        # Lay out the three dense projections in a single output-channel matrix.
++        packed = torch.cat((gate, up, scalar, scalar.new_zeros(15, 2048))).contiguous()
++        # Bind the general-path Parameters to the same checkpoint-valued rows.
++        # A replicated shared expert keeps its complete general-path matrix.
++        gate.data = packed[:256]
++        if not self.replicate_shared_expert:
++            up.data = packed[256 : 256 + up.shape[0]]
++        scalar.data = packed[256 + up.shape[0] : 257 + up.shape[0]]
++        self._packed_shared_weights = (packed, down)
++        return True
++
++    def forward(self, hidden_states, already_sequence_parallel=False):
++        if (
++            self._packed_shared_weights is not None
++            and not already_sequence_parallel
++            and hidden_states.shape[0] in (8, 16, 24, 32)
++            and hidden_states.is_contiguous()
++        ):
++            from .ops.w4a16_mlp import run
++
++            return run(self, hidden_states)
++        return super().forward(hidden_states,already_sequence_parallel=already_sequence_parallel)
+ 
+ def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
+     """Compressed blocks selected per query row."""
+@@ -303,6 +375,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_hidden_states: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -336,6 +409,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_hidden_states is not None:
++            # RadixArk taps the attention input after PLE and the HC mix.
++            aux_hidden_states.append(block_input.clone())
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -419,7 +495,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -561,7 +637,7 @@ class Qwen4ExpModel(nn.Module):
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -599,6 +675,7 @@ class Qwen4ExpModel(nn.Module):
+                 query_start_loc,
+                 ngram_context,
+             )
++        aux_hidden_states: list[torch.Tensor] = []
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+@@ -618,6 +695,11 @@ class Qwen4ExpModel(nn.Module):
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_hidden_states=(
++                    aux_hidden_states
++                    if layer_idx in self.aux_hidden_state_layers
++                    else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -685,6 +767,8 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -741,6 +825,7 @@ class Qwen4ExpForCausalLM(
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
++    SupportsEagle3,
+ ):
+     # The QSA indexer is not listed: quant configs read this mapping before the
+     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
+@@ -802,7 +887,7 @@ class Qwen4ExpForCausalLM(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
+         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
+         return self.model(
+@@ -945,6 +1030,12 @@ class Qwen4ExpForCausalLM(
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        """Project the native vocabulary shard for request-sharded sampling."""
++        logits = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
++        assert logits is not None
++        return logits
++
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+         return self.model._mtp_hidden_buffer
+ 
+@@ -967,6 +1058,11 @@ class Qwen4ExpForCausalLM(
+         return loader.load_weights(weights, mapper=mapper)
+ 
+ 
++_DISK_PLE_ROW_WEIGHTS = frozenset(
++    f"{DISK_PLE_PREFIX}shard_{part}.weight" for part in range(DISK_PLE_PARTS)
++)
++
++
+ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
+     def get_hf_config(self) -> Qwen4ExpConfig:
+         return self.ctx.get_hf_config(Qwen4ExpConfig)
+@@ -1018,6 +1114,8 @@ class Qwen4ExpForConditionalGeneration(
+         self.model_config = vllm_config.model_config
+         self.multimodal_config = multimodal_config
+         self.language_model_only = multimodal_config.language_model_only
++        engram = vllm_config.engram_config
++        self._disk_ple = engram is not None and engram.disk_offload
+         if self.language_model_only:
+             self.use_data_parallel = False
+             self.is_multimodal_pruning_enabled = False
+@@ -1130,6 +1228,9 @@ class Qwen4ExpForConditionalGeneration(
+             self._set_deepstack_input_embeds(deepstack_input_embeds)
+         return inputs_embeds
+ 
++    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.language_model.compute_logits_local(hidden_states)
++
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+         return self.language_model.get_mtp_target_hidden_states()
+ 
+@@ -1140,7 +1241,7 @@ class Qwen4ExpForConditionalGeneration(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if intermediate_tensors is not None:
+             inputs_embeds = None
+         if inputs_embeds is not None and get_pp_group().is_first_rank:
+@@ -1163,6 +1264,11 @@ class Qwen4ExpForConditionalGeneration(
+             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
+         return hidden_states
+ 
++    def is_unused_checkpoint_weight(self, name: str) -> bool:
++        if not self._disk_ple:
++            return False
++        return name in _DISK_PLE_ROW_WEIGHTS
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         mapper = self.hf_to_vllm_mapper | WeightsMapper(
+             orig_to_new_substr={"mtp.": None},
+diff --git a/vllm/models/qwen4_exp/xpu/ops/hc_split_down.py b/vllm/models/qwen4_exp/xpu/ops/hc_split_down.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..47b88a0e04fffdf97e519655283ad6a94a4a63c4
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/hc_split_down.py
+@@ -0,0 +1,72 @@
++"""Split-K HC projection with packed [split,N,K/split] rows. FP32 partials."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def partial(
++    X,
++    W,
++    P,
++    M: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    S: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    PACKED: tl.constexpr,
++):
++    sn = tl.program_id(0)
++    sp = tl.program_id(1)
++    rm = tl.program_id(2) * BM + tl.arange(0, BM)
++    rn = sn * BN + tl.arange(0, BN)
++    rk = tl.arange(0, BK)
++    acc = tl.full((BM, BN), 0, tl.float32)
++    for j in tl.static_range(K // S // BK):
++        inner = j * BK + rk
++        k = sp * (K // S) + inner
++        a = tl.load(X + rm[:, None] * K + k[None, :], rm[:, None] < M, 0)
++        if PACKED:
++            b = tl.load(
++                W + (sp * N + rn[:, None]) * (K // S) + inner[None, :],
++                rn[:, None] < N,
++                0,
++            )
++        else:
++            b = tl.load(W + rn[:, None] * K + k[None, :], rn[:, None] < N, 0)
++        acc = tl.dot(a, tl.trans(b), acc)
++    tl.store(
++        P + (sp * M + rm[:, None]) * N + rn[None, :],
++        acc,
++        (rm[:, None] < M) & (rn[None, :] < N),
++    )
++
++
++@triton.jit
++def finish(
++    P, L, I, M: tl.constexpr, N: tl.constexpr, S: tl.constexpr, HC: tl.constexpr
++):
++    r = tl.program_id(0)
++    n = tl.program_id(1) * 16 + tl.arange(0, 16)
++    s = tl.arange(0, S)
++    v = tl.sum(tl.load(P + (s[:, None] * M + r) * N + n[None, :]), axis=0).to(
++        tl.bfloat16
++    )
++    h = v.to(tl.float32) / HC
++    tl.store(L + r * 256 + n, h * tl.sigmoid(h), n < 256)
++    tl.store(I + r * HC + n - 256, v, (n >= 256) & (n < 256 + HC))
++
++
++def run(x, w, s, n, packed, bn, bk, nw):
++    m, k = x.shape
++    p = torch.empty(s, m, n, device=x.device, dtype=torch.float32)
++    l = x.new_empty(m, 256)
++    i = x.new_empty(m, 4)
++    partial[(triton.cdiv(n, bn), s, triton.cdiv(m, 16))](
++        x, w, p, m, n, k, s, 16, bn, bk, packed, num_warps=nw, num_stages=1
++    )
++    finish[(m, n // 16)](p, l, i, m, n, s, 4, num_warps=1)
++    return l, i
+diff --git a/vllm/models/qwen4_exp/xpu/ops/moe_route_epilogue.py b/vllm/models/qwen4_exp/xpu/ops/moe_route_epilogue.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..351341450d891176cf0fddb7a743586194bf0307
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/moe_route_epilogue.py
+@@ -0,0 +1,160 @@
++"""small-row MoE routing and epilogue kernels.
++
++route_queue: per-row router softmax and top-8 with the vendor TopKGating
++reduction order and tie rule, the shared-expert activation and scalar gate,
++and (in the last row program to finish) the routed tile queue.
++epilogue: shared-expert down projection, routed gather and gated shared add.
++"""
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _max(a, b):
++    return tl.maximum(a, b)
++
++
++@triton.jit
++def _halve(s, N: tl.constexpr):
++    lo, hi = tl.split(tl.permute(tl.reshape(s, (2, N // 2)), (1, 0)))
++    return lo + hi
++
++
++@triton.jit
++def route_queue_kernel(Y, PAD, W, IDS, ACT, GATE, META, SRC, REV, CNT,
++                       R: tl.constexpr, I: tl.constexpr, IP: tl.constexpr,
++                       STRIDE: tl.constexpr, LANES: tl.constexpr, HAS_PAD: tl.constexpr):
++    row = tl.program_id(0)
++    cols = tl.arange(0, 256)
++    x = tl.load(Y + row * STRIDE + cols).to(tl.float32)
++    mx = tl.max(x, 0)
++    e = tl.exp(x - mx)
++    # TopKGating<8,256,...>: each 32-lane thread sums 8 contiguous experts in
++    # order, then an xor butterfly combines the lanes.
++    ev, od = tl.split(tl.reshape(e, (32, 4, 2)))
++    e04, e26 = tl.split(tl.reshape(ev, (32, 2, 2)))
++    e15, e37 = tl.split(tl.reshape(od, (32, 2, 2)))
++    e0, e4 = tl.split(e04)
++    e2, e6 = tl.split(e26)
++    e1, e5 = tl.split(e15)
++    e3, e7 = tl.split(e37)
++    s = e0 + e1
++    s = s + e2
++    s = s + e3
++    s = s + e4
++    s = s + e5
++    s = s + e6
++    s = s + e7
++    s = _halve(s, 32)
++    s = _halve(s, 16)
++    s = _halve(s, 8)
++    s = _halve(s, 4)
++    s = _halve(s, 2)
++    total = tl.sum(s, 0)
++    p = e * tl.math.div_rn(1.0, total)
++    if HAS_PAD:
++        pad = tl.load(PAD + row) != 0
++    else:
++        pad = False
++    kcol = tl.arange(0, 8)
++    vals = tl.zeros((8,), tl.float32)
++    ids = tl.zeros((8,), tl.int32)
++    tot = 0.0
++    pm = p
++    for k in tl.static_range(8):
++        m = tl.max(pm, 0)
++        idx = tl.min(tl.where(pm == m, cols, 256), 0)
++        tot = tot + tl.where(pad, 0.0, m)
++        vals = tl.where(kcol == k, m, vals)
++        ids = tl.where(kcol == k, idx, ids)
++        pm = tl.where(cols == idx, -10000.0, pm)
++    denom = tl.where(tot > 0.0, tot, 1.0)
++    w = tl.where(pad, 0.0, vals) * tl.math.div_rn(1.0, denom)
++    ids = tl.where(pad, -1, ids)
++    tl.store(W + row * 8 + kcol, w)
++    tl.store(IDS + row * 8 + kcol, ids)
++    ic = tl.arange(0, IP)
++    im = ic < I
++    g = tl.load(Y + row * STRIDE + 256 + ic, im, 0).to(tl.float32)
++    u = tl.load(Y + row * STRIDE + 256 + I + ic, im, 0).to(tl.float32)
++    v = (g * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32) * u
++    tl.store(ACT + row * I + ic, v, im)
++    sc = tl.load(Y + row * STRIDE + 256 + 2 * I).to(tl.float32)
++    tl.store(GATE + row, tl.sigmoid(sc).to(tl.bfloat16))
++    done = tl.atomic_add(CNT, 1, sem="acq_rel", scope="gpu")
++    if done == R - 1:
++        i = tl.arange(0, LANES)
++        E: tl.constexpr = 256
++        NR: tl.constexpr = R * 8
++        ex0 = tl.load(IDS + i, i < NR, E, volatile=True)
++        valid = (ex0 >= 0) & (ex0 < E)
++        key = tl.sort(tl.where(valid, ex0, E).to(tl.int32) * LANES + i, descending=False)
++        ex = key // LANES
++        orig = key % LANES
++        prev = tl.gather(ex, tl.maximum(i - 1, 0), 0)
++        new = (i == 0) | (ex != prev)
++        start = tl.associative_scan(tl.where(new, i, 0), 0, _max)
++        tile = ((i - start) % 8 == 0) & (ex < E)
++        nt = tl.sum(tile.to(tl.int32), 0)
++        gid = tl.cumsum(tile.to(tl.int32), 0) - 1
++        tl.store(META + gid, ex, tile)
++        tl.store(META + NR + 1 + gid, i, tile)
++        tl.store(META + NR + 1 + nt, tl.sum((ex < E).to(tl.int32), 0))
++        tl.store(META + 2 * (NR + 1), nt)
++        tl.store(SRC + i, orig // 8, i < NR)
++        tl.store(REV + orig, tl.where(ex < E, i, -1), orig < NR)
++        tl.atomic_xchg(CNT, 0, sem="relaxed", scope="gpu")
++
++
++@triton.jit
++def epilogue_kernel(D, REV, W, ACT, WD, G, OUT, R: tl.constexpr, RP: tl.constexpr,
++                    I: tl.constexpr, H: tl.constexpr, BN: tl.constexpr):
++    rows = tl.arange(0, RP)
++    rmask = rows < R
++    j = tl.program_id(0) * BN + tl.arange(0, BN)
++    ic = tl.arange(0, I)
++    a = tl.load(ACT + rows[:, None] * I + ic[None, :], rmask[:, None], 0)
++    b = tl.load(WD + j[:, None] * I + ic[None, :])
++    shared = tl.dot(a, tl.trans(b)).to(tl.bfloat16).to(tl.float32)
++    acc = tl.zeros((RP, BN), tl.float32)
++    for t in tl.static_range(8):
++        r = tl.load(REV + rows * 8 + t, rmask, -1)
++        w = tl.load(W + rows * 8 + t, rmask, 0)
++        x = tl.load(D + r[:, None] * H + j[None, :], (r >= 0)[:, None], 0).to(tl.float32)
++        acc = tl.fma(x, w[:, None], acc)
++    routed = acc.to(tl.bfloat16).to(tl.float32)
++    gate = tl.load(G + rows, rmask, 0).to(tl.float32)
++    out = routed + (shared * gate[:, None]).to(tl.bfloat16).to(tl.float32)
++    tl.store(OUT + rows[:, None] * H + j[None, :], out, rmask[:, None])
++
++
++_counters = {}
++
++
++def route(projection, rows, inter, pad):
++    """Returns (weights, ids, act, gate, meta, src, rev)."""
++    dev = projection.device
++    cnt = _counters.get(dev)
++    if cnt is None:
++        cnt = _counters[dev] = torch.zeros(1, dtype=torch.int32, device=dev)
++    r = rows * 8
++    w = torch.empty(rows, 8, dtype=torch.float32, device=dev)
++    ids = torch.empty(rows, 8, dtype=torch.int32, device=dev)
++    act = projection.new_empty(rows, inter)
++    gate = projection.new_empty(rows)
++    meta = torch.empty(2 * (r + 1) + 1, dtype=torch.int32, device=dev)
++    src = torch.empty(r, dtype=torch.int32, device=dev)
++    rev = torch.empty(rows, 8, dtype=torch.int32, device=dev)
++    route_queue_kernel[(rows,)](
++        projection, pad if pad is not None else projection, w, ids, act, gate,
++        meta, src, rev, cnt, rows, inter, triton.next_power_of_2(inter),
++        projection.stride(0), triton.next_power_of_2(r), pad is not None, num_warps=1)
++    return w, ids, act, gate, meta, src, rev
++
++
++def epilogue(d, rev, w, act, down, gate, out):
++    rows, inter = act.shape
++    nw = 4 if inter == 256 and rows <= 16 else 8
++    epilogue_kernel[(2048 // 32,)](
++        d, rev, w, act, down, gate, out, rows, max(16, triton.next_power_of_2(rows)),
++        inter, 2048, 32, num_warps=nw)
+diff --git a/vllm/models/qwen4_exp/xpu/ops/moe_shared_epilogue.py b/vllm/models/qwen4_exp/xpu/ops/moe_shared_epilogue.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..568665bd4aea2e745157158878a59a7d4cdcd0e7
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/moe_shared_epilogue.py
+@@ -0,0 +1,19 @@
++"""Exact top-eight softmax router and shared-expert epilogues for the small-row path."""
++
++from vllm.triton_utils import triton, tl
++
++
++@triton.jit
++def gather_shared(D, REV, W, S, G, OUT, H: tl.constexpr, B: tl.constexpr):
++    row = tl.program_id(0)
++    j = tl.program_id(1) * B + tl.arange(0, B)
++    acc = tl.full((B,), 0, tl.float32)
++    for t in tl.static_range(8):
++        r = tl.load(REV + row * 8 + t)
++        w = tl.load(W + row * 8 + t)
++        x = tl.load(D + r * H + j, r >= 0, 0).to(tl.float32)
++        acc = tl.fma(x, w, acc)
++    routed = acc.to(tl.bfloat16).to(tl.float32)
++    shared = tl.load(S + row * H + j).to(tl.float32)
++    gate = tl.load(G + row).to(tl.float32)
++    tl.store(OUT + row * H + j, routed + (shared * gate).to(tl.bfloat16).to(tl.float32))
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa.py b/vllm/models/qwen4_exp/xpu/ops/qsa.py
+index b67c1c763b160fa9e79eb1cb574d8d8879329e2c..b968d0d9117a47eeb77d7cb82a8227e85f4e9b12 100644
+--- a/vllm/models/qwen4_exp/xpu/ops/qsa.py
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa.py
+@@ -1,12 +1,18 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Qwen4Exp QSA sparse attention and cache updates on XPU.
+ 
+ XPU copy of `nvidia/ops/qsa.py` with an XPU split-K tile and launch config.
+ """
+ 
++import os
+ import torch
+ 
++_GENERAL_SPARSE_ATTN = os.getenv("QWEN4_XPU_GENERAL_SPARSE_ATTN","1") == "1"
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from .short_qsa import attend as attend_short
++
+ from vllm.models.qwen4_exp.xpu.ops.qsa_indexer import (
+     qsa_selected_tokens,
+     qsa_selection_count,
+@@ -686,6 +692,15 @@ def qsa_sparse_paged_attention(
+     if not q.shape[0]:
+         return out
+ 
++    if is_forward_context_available() and get_forward_context().additional_kwargs.get("short_qsa", False):
++        return attend_short(q, k_cache, v_cache, block_table, token_to_req, positions, output_gate_view, out, softmax_scale)
++
++    if (_GENERAL_SPARSE_ATTN and (not use_prefill_config or q.shape[1] == 8) and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16 and head_dim == 256
++        and k_cache.shape[2] == 1 and q.shape[1] in (4,8) and compress_ratio == 4
++        and indices.shape[1] == 512 and indices.is_contiguous() and out.is_contiguous()):
++        from .qsa_sparse_attention import attend
++        return attend(q,k_cache,v_cache,indices,block_table,token_to_req,positions,output_gate_view,out)
++
+     return _qsa_sparse_paged_splitk(
+         q,
+         k_cache,
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa_dense_prefill.py b/vllm/models/qwen4_exp/xpu/ops/qsa_dense_prefill.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..613dec5b6282609a53d7fa0e5502b3280843bf73
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa_dense_prefill.py
+@@ -0,0 +1,120 @@
++"""Native paged causal QSA for prefill rows whose entire prefix fits the selection budget."""
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _attend(
++    Q,
++    K,
++    V,
++    T,
++    START,
++    POS,
++    GATE,
++    OUT,
++    M,
++    QS: tl.constexpr,
++    QH: tl.constexpr,
++    KS: tl.constexpr,
++    KT: tl.constexpr,
++    KH: tl.constexpr,
++    VS: tl.constexpr,
++    VT: tl.constexpr,
++    VH: tl.constexpr,
++    TS: tl.constexpr,
++    PS: tl.constexpr,
++    GS: tl.constexpr,
++    GH: tl.constexpr,
++    OS: tl.constexpr,
++    OH: tl.constexpr,
++    PAGE: tl.constexpr,
++    G: tl.constexpr,
++    D: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++):
++    req = tl.program_id(0)
++    head = tl.program_id(1)
++    first = tl.load(START + req) + tl.program_id(2) * BM
++    end = tl.minimum(tl.load(START + req + 1), M)
++    if first >= end:
++        return
++    row = first + tl.arange(0, BM)
++    pos = tl.load(POS + row * PS, row < end, -1).to(tl.int32)
++    d = tl.arange(0, D)
++    q = tl.load(Q + row[:, None] * QS + head * QH + d[None, :], row[:, None] < end, 0.0)
++    mx = tl.full((BM,), -1e20, tl.float32)
++    mass = tl.full((BM,), 0, tl.float32)
++    acc = tl.full((BM, D), 0, tl.float32)
++    limit = tl.max(pos, 0) + 1
++    for tile in range(tl.cdiv(limit, BN)):
++        c = tile * BN + tl.arange(0, BN)
++        page = tl.load(T + req * TS + c // PAGE, c < limit, 0).to(tl.int64)
++        k = tl.load(
++            K
++            + page[None, :] * KS
++            + (c % PAGE)[None, :] * KT
++            + (head // G) * KH
++            + d[:, None],
++            c[None, :] < limit,
++            0.0,
++        )
++        v = tl.load(
++            V
++            + page[:, None] * VS
++            + (c % PAGE)[:, None] * VT
++            + (head // G) * VH
++            + d[None, :],
++            c[:, None] < limit,
++            0.0,
++        )
++        scores = tl.dot(q, k) * 0.0901684400556  # log2(e) / sqrt(256)
++        causal = c[None, :] <= pos[:, None]
++        scores = tl.where(causal, scores, -1e20)
++        nxt = tl.maximum(mx, tl.max(scores, 1))
++        a = tl.exp2(mx - nxt)
++        prob = tl.where(causal, tl.exp2(scores - nxt[:, None]), 0.0)
++        mass = mass * a + tl.sum(prob, 1)
++        acc = tl.dot(prob.to(tl.bfloat16), v, acc=acc * a[:, None])
++        mx = nxt
++    gate = tl.load(
++        GATE + row[:, None] * GS + head * GH + d[None, :], row[:, None] < end, 0.0
++    ).to(tl.float32)
++    value = (acc / tl.maximum(mass, 1e-20)[:, None]).to(tl.bfloat16).to(tl.float32)
++    tl.store(
++        OUT + row[:, None] * OS + head * OH + d[None, :],
++        value * tl.sigmoid(gate),
++        row[:, None] < end,
++    )
++
++
++def attend(q, k, v, table, starts, pos, gate, out, max_query):
++    m, h, d = q.shape
++    assert d == 256
++    bm, bn = 16, 32
++    _attend[(starts.numel() - 1, h, triton.cdiv(max_query, bm))](
++        q,
++        k,
++        v,
++        table,
++        starts,
++        pos,
++        gate,
++        out,
++        m,
++        *q.stride()[:2],
++        *k.stride()[:3],
++        *v.stride()[:3],
++        table.stride(0),
++        pos.stride(0),
++        *gate.stride()[:2],
++        *out.stride()[:2],
++        k.shape[1],
++        h // k.shape[2],
++        d,
++        bm,
++        bn,
++        num_warps=4,
++        num_stages=1,
++    )
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa_history.py b/vllm/models/qwen4_exp/xpu/ops/qsa_history.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa7bccb7cadcea84aebfc9d29c57004e29329023
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa_history.py
+@@ -0,0 +1,127 @@
++"""Commit completed indexer groups and the raw M-RoPE ring in a single launch."""
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _commit(
++    POOL,
++    FIRST,
++    WEIGHT,
++    COS,
++    KEYS,
++    POS,
++    RAW,
++    ROPE,
++    COMP,
++    RS,
++    CS,
++    K0: tl.constexpr,
++    K1: tl.constexpr,
++    P0: tl.constexpr,
++    P1: tl.constexpr,
++    R0: tl.constexpr,
++    R1: tl.constexpr,
++    R2: tl.constexpr,
++    T0: tl.constexpr,
++    T1: tl.constexpr,
++    T2: tl.constexpr,
++    C0: tl.constexpr,
++    C1: tl.constexpr,
++    C2: tl.constexpr,
++    RP: tl.constexpr,
++    CP: tl.constexpr,
++    NR: tl.constexpr,
++    NC: tl.constexpr,
++    RD: tl.constexpr,
++    D: tl.constexpr,
++    SH: tl.constexpr,
++    SW: tl.constexpr,
++    EPS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    d = tl.arange(0, D)
++    raw_slot = tl.load(RS + row)
++    if (raw_slot >= 0) & (raw_slot < NR * RP):
++        raw_off = (raw_slot // RP).to(tl.int64) * R0 + (raw_slot % RP) * R1
++        tl.store(RAW + raw_off + d * R2, tl.load(KEYS + row * K0 + d * K1))
++        axis = tl.arange(0, 4)
++        xyz = tl.load(POS + row * P0 + axis * P1, axis < 3, 0)
++        rope_off = (raw_slot // RP).to(tl.int64) * T0 + (raw_slot % RP) * T1
++        tl.store(ROPE + rope_off + axis * T2, xyz, axis < 3)
++    slot = tl.load(CS + row)
++    if (slot >= 0) & (slot < NC * CP):
++        pooled = tl.load(POOL + row * D + d).to(tl.float32)
++        scale = tl.rsqrt(tl.sum(pooled * pooled, 0) / D + EPS)
++        v = (pooled * scale * (1.0 + tl.load(WEIGHT + d).to(tl.float32))).to(
++            tl.bfloat16
++        )
++        half: tl.constexpr = RD // 2
++        lane = d % half
++        axis = tl.where(
++            (lane % 3 == 1) & (lane <= 3 * SH),
++            1,
++            tl.where((lane % 3 == 2) & (lane <= 3 * SW), 2, 0),
++        )
++        pos = tl.load(FIRST + row * 3 + axis)
++        cosine = tl.load(COS + pos * RD + lane)
++        sine = tl.load(COS + pos * RD + half + lane)
++        other = tl.gather(v, d ^ half, 0)
++        # Match the two BF16 products used in triton_mrope.
++        prod = (v * cosine).to(tl.bfloat16)
++        cross = (other * sine).to(tl.bfloat16)
++        rotated = tl.where(d < half, prod - cross, prod + cross)
++        off = (slot // CP).to(tl.int64) * C0 + (slot % CP) * C1
++        tl.store(COMP + off + d * C2, tl.where(d < RD, rotated, v))
++
++
++def commit(
++    pooled,
++    first,
++    weight,
++    cache,
++    keys,
++    positions,
++    raw,
++    rope,
++    compressed,
++    raw_slots,
++    comp_slots,
++    section,
++    eps,
++):
++    _commit[(keys.shape[0],)](
++        pooled,
++        first,
++        weight,
++        cache,
++        keys,
++        positions,
++        raw,
++        rope,
++        compressed,
++        raw_slots,
++        comp_slots,
++        *keys.stride(),
++        positions.stride(0),
++        positions.stride(2),
++        raw.stride(0),
++        raw.stride(1),
++        raw.stride(3),
++        rope.stride(0),
++        rope.stride(1),
++        rope.stride(3),
++        compressed.stride(0),
++        compressed.stride(1),
++        compressed.stride(3),
++        raw.shape[1],
++        compressed.shape[1],
++        raw.shape[0],
++        compressed.shape[0],
++        cache.shape[1],
++        keys.shape[-1],
++        section[1],
++        section[2],
++        eps,
++        num_warps=2,
++    )
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa_indexer.py b/vllm/models/qwen4_exp/xpu/ops/qsa_indexer.py
+index 1d190378412ba178edb42de3167c5e5e0684c712..fedf8655fa31df92a007bff039e254371c26a20b 100644
+--- a/vllm/models/qwen4_exp/xpu/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa_indexer.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Triton kernels for Qwen4Exp QSA index selection on XPU.
+ 
+ XPU copy of `nvidia/ops/qsa_indexer.py`; top-k uses the vllm-xpu-kernels
+@@ -316,13 +317,17 @@ def _prefill_logits(
+         num_queries, logits_width
+     )
+ 
+-    # tuned on GB300
+-    if k_cache.dtype == torch.float8_e4m3fn:
+-        TILE_R, STAGES, num_warps = 32, 2, 8
++    if k_cache.dtype == torch.bfloat16 and q.shape[1:] == (4,128):
++        # The four index heads share each paged key tile. Limit the live
++        # accumulator on Xe2 and parallelize across the compressed columns.
++        if logits_width <= 1024:
++            TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 8, 32, 2, 1, 2
++        else:
++            TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 32, 64, 2, 1, 8
++    elif k_cache.dtype == torch.float8_e4m3fn:
++        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 32, 64, 16, 2, 8
+     else:
+-        TILE_R, STAGES, num_warps = 64, 2, 4
+-    BLOCK_N = 64
+-    K_TILES = 16
++        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 64, 64, 16, 2, 4
+     grid = (
+         page_table.shape[0],
+         triton.cdiv(min(num_queries, max_query_len), TILE_R),
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa_qkv_prepare.py b/vllm/models/qwen4_exp/xpu/ops/qsa_qkv_prepare.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d094d46f00e359d9813033ae2a99dda9060153a9
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa_qkv_prepare.py
+@@ -0,0 +1,110 @@
++"""Normalize the QSA query, key and index query and apply their common M-RoPE."""
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _rot(
++    X,
++    W,
++    C,
++    P,
++    row,
++    PS0: tl.constexpr,
++    PS1: tl.constexpr,
++    D: tl.constexpr,
++    EPS: tl.constexpr,
++    ROWS: tl.constexpr,
++):
++    d = tl.arange(0, D)
++    x = tl.load(X + d).to(tl.float32)
++    norm = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
++    v = (x * norm * (1.0 + tl.load(W + d).to(tl.float32))).to(tl.bfloat16)
++    lane = d % 32
++    axis = tl.where(
++        (lane % 3 == 1) & (lane <= 33),
++        1,
++        tl.where((lane % 3 == 2) & (lane <= 30), 2, 0),
++    )
++    p = tl.load(P + axis * PS0 + row * PS1)
++    p = tl.where(p < 0, p + ROWS, p)
++    cs = tl.load(C + p * 64 + lane)
++    sn = tl.load(C + p * 64 + 32 + lane)
++    a = (v * cs).to(tl.bfloat16)
++    b = (tl.gather(v, d ^ 32, 0) * sn).to(tl.bfloat16)
++    return tl.where(d < 64, tl.where(d < 32, a - b, a + b), v)
++
++
++@triton.jit
++def _prepare(
++    X,
++    IX,
++    QW,
++    KW,
++    IW,
++    C,
++    P,
++    Q,
++    K,
++    G,
++    IQ,
++    XS: tl.constexpr,
++    IS: tl.constexpr,
++    PS0: tl.constexpr,
++    PS1: tl.constexpr,
++    H: tl.constexpr,
++    EPS: tl.constexpr,
++    ROWS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    h = tl.program_id(1)
++    if h < H:
++        base = X + row * XS + h * 512
++        d = tl.arange(0, 256)
++        tl.store(
++            Q + (row * H + h) * 256 + d,
++            _rot(base, QW, C, P, row, PS0, PS1, 256, EPS, ROWS),
++        )
++        tl.store(G + (row * H + h) * 256 + d, tl.load(base + 256 + d))
++    elif h == H:
++        d = tl.arange(0, 256)
++        tl.store(
++            K + row * 256 + d,
++            _rot(X + row * XS + H * 512, KW, C, P, row, PS0, PS1, 256, EPS, ROWS),
++        )
++    else:
++        di = tl.arange(0, 128)
++        i = h - H - 1
++        tl.store(
++            IQ + (row * 4 + i) * 128 + di,
++            _rot(IX + row * IS + i * 128, IW, C, P, row, PS0, PS1, 128, EPS, ROWS),
++        )
++
++
++def prepare(x, ix, qw, kw, iw, cos, positions, h, eps, need_index):
++    m = x.shape[0]
++    q = x.new_empty(m, h, 256)
++    k = x.new_empty(m, 1, 256)
++    gate = x.new_empty(m, h, 256)
++    iq = x.new_empty(m, 4, 128) if need_index else None
++    _prepare[(m, h + 1 + (4 if need_index else 0))](
++        x,
++        ix,
++        qw,
++        kw,
++        iw,
++        cos,
++        positions,
++        q,
++        k,
++        gate,
++        iq if need_index else k,
++        x.stride(0),
++        ix.stride(0),
++        *positions.stride(),
++        h,
++        eps,
++        cos.shape[0],
++        num_warps=2,
++    )
++    return q, k, x[:, h * 512 + 256 : h * 512 + 512].view(m, 1, 256), gate, iq
+diff --git a/vllm/models/qwen4_exp/xpu/ops/qsa_sparse_attention.py b/vllm/models/qwen4_exp/xpu/ops/qsa_sparse_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..90386d741e3f5a16efc3d25a78a044aad96e1995
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/qsa_sparse_attention.py
+@@ -0,0 +1,203 @@
++"""Separate QK and PV tilings for a BF16 sparse paged attention query."""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.models.qwen4_exp.xpu.ops.qsa_indexer import qsa_selected_tokens
++
++
++@triton.jit
++def _score(
++    Q,
++    K,
++    ID,
++    T,
++    R,
++    POS,
++    LOG,
++    PHYS,
++    QS: tl.constexpr,
++    QH: tl.constexpr,
++    KS: tl.constexpr,
++    KT: tl.constexpr,
++    TS: tl.constexpr,
++    TW: tl.constexpr,
++    NR: tl.constexpr,
++    NP: tl.constexpr,
++    PAGE: tl.constexpr,
++    H: tl.constexpr,
++    W: tl.constexpr,
++    B: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * B + tl.arange(0, B)
++    d = tl.arange(0, 256)
++    h = tl.arange(0, H)
++    r = tl.load(R + row)
++    p = tl.load(POS + row)
++    token = qsa_selected_tokens(ID + row * 512, p, col, 512, 4)
++    ok = (r >= 0) & (r < NR) & (token >= 0) & (token // PAGE < TW)
++    page = tl.load(T + tl.maximum(r, 0) * TS + tl.maximum(token, 0) // PAGE, ok, -1)
++    ok = ok & (page >= 0) & (page < NP)
++    offset = tl.maximum(token, 0) % PAGE
++    physical = tl.where(ok, page * PAGE + offset, -1)
++    tl.store(PHYS + row * W + col, physical, col < W)
++    q = tl.load(Q + row * QS + h[:, None] * QH + d[None, :])
++    k = tl.load(
++        K + page[None, :].to(tl.int64) * KS + offset[None, :] * KT + d[:, None],
++        ok[None, :],
++        0.0,
++    )
++    x = tl.dot(q, k) * 0.0625
++    tl.store(
++        LOG + (row * H + h[:, None]) * W + col[None, :],
++        tl.where(ok[None, :], x, -float("inf")),
++        col[None, :] < W,
++    )
++
++
++@triton.jit
++def _prob(LOG, PROB, DEN, W: tl.constexpr, B: tl.constexpr):
++    i = tl.program_id(0)
++    j = tl.arange(0, B)
++    x = tl.load(LOG + i * W + j, j < W, -float("inf"))
++    maximum = tl.max(x, 0)
++    w = tl.where(maximum != -float("inf"), tl.exp(x - maximum), 0.0)
++    tl.store(PROB + i * W + j, w, j < W)
++    tl.store(DEN + i, tl.sum(w, 0))
++
++
++@triton.jit
++def _pv(
++    V,
++    PHYS,
++    PROB,
++    PART,
++    VS: tl.constexpr,
++    VT: tl.constexpr,
++    PAGE: tl.constexpr,
++    H: tl.constexpr,
++    W: tl.constexpr,
++    S: tl.constexpr,
++    B: tl.constexpr,
++    D: tl.constexpr,
++):
++    row = tl.program_id(0)
++    sp = tl.program_id(1)
++    di = tl.program_id(2) * D + tl.arange(0, D)
++    h = tl.arange(0, H)
++    acc = tl.full((H, D), 0, tl.float32)
++    for t in range(sp, triton.cdiv(W, B), S):
++        j = t * B + tl.arange(0, B)
++        ix = tl.load(PHYS + row * W + j, j < W, -1)
++        ok = ix >= 0
++        safe = tl.maximum(ix, 0)
++        v = tl.load(
++            V
++            + (safe // PAGE)[:, None].to(tl.int64) * VS
++            + (safe % PAGE)[:, None] * VT
++            + di[None, :],
++            ok[:, None],
++            0.0,
++        )
++        w = tl.load(PROB + (row * H + h[:, None]) * W + j[None, :], j[None, :] < W, 0.0)
++        acc = tl.dot(w, v, acc)
++    tl.store(
++        PART + ((sp * tl.num_programs(0) + row) * H + h[:, None]) * 256 + di[None, :],
++        acc,
++    )
++
++
++@triton.jit
++def _end(
++    PART,
++    DEN,
++    G,
++    Y,
++    H: tl.constexpr,
++    S: tl.constexpr,
++    G0: tl.constexpr,
++    G1: tl.constexpr,
++):
++    row = tl.program_id(0)
++    h = tl.program_id(1)
++    s = tl.arange(0, S)
++    d = tl.arange(0, 256)
++    v = tl.sum(
++        tl.load(
++            PART + ((s[:, None] * tl.num_programs(0) + row) * H + h) * 256 + d[None, :]
++        ),
++        0,
++    )
++    den = tl.load(DEN + row * H + h)
++    a = (v / tl.maximum(den, 1e-30)).to(tl.bfloat16).to(tl.float32)
++    g = tl.load(G + row * G0 + h * G1 + d).to(tl.float32)
++    tl.store(Y + (row * H + h) * 256 + d, a * tl.sigmoid(g))
++
++
++def tile(q, k, v, ids, t, r, p, gate, out):
++    bs, bv, d, s, wg = 32, 64, 64, 8, 4
++    m, h, _ = q.shape
++    w = 2080
++    log = q.new_empty(m, h, w, dtype=torch.float32)
++    prob = q.new_empty(m, h, w)
++    den = log.new_empty(m, h)
++    phys = ids.new_empty(m, w)
++    part = log.new_empty(s, m, h, 256)
++    _score[(m, triton.cdiv(w, bs))](
++        q,
++        k,
++        ids,
++        t,
++        r,
++        p,
++        log,
++        phys,
++        *q.stride()[:2],
++        *k.stride()[:2],
++        t.stride(0),
++        t.shape[1],
++        t.shape[0],
++        k.shape[0],
++        k.shape[1],
++        h,
++        w,
++        bs,
++        num_warps=wg,
++        num_stages=1,
++    )
++    _prob[(m * h,)](log, prob, den, w, 4096, num_warps=8)
++    _pv[(m, s, 256 // d)](
++        v,
++        phys,
++        prob,
++        part,
++        *v.stride()[:2],
++        v.shape[1],
++        h,
++        w,
++        s,
++        bv,
++        d,
++        num_warps=wg,
++        num_stages=1,
++    )
++    _end[(m, h)](part, den, gate, out, h, s, *gate.stride()[:2], num_warps=4)
++
++
++def attend(q, k, v, ids, table, req, positions, gate, out):
++    # An eight-head 256-row tile uses about 45 MiB of temporaries. Reuse the
++    # same allocator blocks on each pass through a large or mixed prefill.
++    for start in range(0, q.shape[0], 256):
++        rows = slice(start, start + 256)
++        tile(
++            q[rows],
++            k,
++            v,
++            ids[rows],
++            table,
++            req[rows],
++            positions[rows],
++            gate[rows],
++            out[rows],
++        )
++    return out
+diff --git a/vllm/models/qwen4_exp/xpu/ops/short_qsa.py b/vllm/models/qwen4_exp/xpu/ops/short_qsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23818e9f64c7f9dfc39c95f782d5135a90ee6436
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/short_qsa.py
+@@ -0,0 +1,189 @@
++"""Paged BF16 attention for uniform verification inside the QSA selection budget."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _partial(
++    Q,
++    K,
++    V,
++    T,
++    REQ,
++    POS,
++    O,
++    L,
++    QS0: tl.constexpr,
++    QS1: tl.constexpr,
++    KS0: tl.constexpr,
++    KS1: tl.constexpr,
++    KS2: tl.constexpr,
++    VS0: tl.constexpr,
++    VS1: tl.constexpr,
++    VS2: tl.constexpr,
++    TS: tl.constexpr,
++    PS: tl.constexpr,
++    PAGE: tl.constexpr,
++    PAGES: tl.constexpr,
++    M: tl.constexpr,
++    H: tl.constexpr,
++    G: tl.constexpr,
++    D: tl.constexpr,
++    NREQ: tl.constexpr,
++    S: tl.constexpr,
++    R: tl.constexpr,
++    B: tl.constexpr,
++    SCALE: tl.constexpr,
++):
++    group = tl.program_id(0)
++    kv = tl.program_id(1)
++    split = tl.program_id(2)
++    lane = tl.arange(0, R * G)
++    row = group * R + lane // G
++    head = kv * G + lane % G
++    dim = tl.arange(0, D)
++    req = tl.load(REQ + group * R)
++    pos = tl.load(POS + row * PS).to(tl.int32)
++    valid_req = (req >= 0) & (req < NREQ)
++    limit = tl.max(pos, 0) + 1
++    if split * B >= limit or not valid_req:
++        return
++    q = tl.load(Q + row[:, None] * QS0 + head[:, None] * QS1 + dim[None, :])
++    acc = tl.full((R * G, D), 0, tl.float32)
++    mx = tl.full((R * G,), -1e20, tl.float32)
++    mass = tl.full((R * G,), 0, tl.float32)
++    for tile in range(split, tl.cdiv(limit, B), S):
++        col = tile * B + tl.arange(0, B)
++        page = tl.load(T + req * TS + col // PAGE, col < limit, 0)
++        ok = (col < limit) & (page >= 0) & (page < PAGES)
++        key = tl.load(
++            K
++            + page[None, :].to(tl.int64) * KS0
++            + (col % PAGE)[None, :] * KS1
++            + kv * KS2
++            + dim[:, None],
++            ok[None, :],
++            0,
++        )
++        val = tl.load(
++            V
++            + page[:, None].to(tl.int64) * VS0
++            + (col % PAGE)[:, None] * VS1
++            + kv * VS2
++            + dim[None, :],
++            ok[:, None],
++            0,
++        )
++        score = tl.dot(q, key) * (SCALE * 1.4426950408889634)
++        causal = ok[None, :] & (col[None, :] <= pos[:, None])
++        score = tl.where(causal, score, -1e20)
++        nxt = tl.maximum(mx, tl.max(score, 1))
++        alpha = tl.exp2(mx - nxt)
++        prob = tl.where(causal, tl.exp2(score - nxt[:, None]), 0.0)
++        acc = tl.dot(prob.to(tl.bfloat16), val, acc=acc * alpha[:, None])
++        mass = mass * alpha + tl.sum(prob, 1)
++        mx = nxt
++    flat = (split * M + row) * H + head
++    tl.store(
++        O + flat[:, None] * D + dim[None, :], acc / tl.maximum(mass, 1e-20)[:, None]
++    )
++    tl.store(
++        L + flat,
++        tl.where(mass > 0, mx + tl.log2(tl.maximum(mass, 1e-20)), -float("inf")),
++    )
++
++
++@triton.jit
++def _merge(
++    O,
++    L,
++    POS,
++    REQ,
++    GATE,
++    Y,
++    PS: tl.constexpr,
++    GS0: tl.constexpr,
++    GS1: tl.constexpr,
++    YS0: tl.constexpr,
++    YS1: tl.constexpr,
++    M: tl.constexpr,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    NREQ: tl.constexpr,
++    S: tl.constexpr,
++    B: tl.constexpr,
++):
++    row = tl.program_id(0)
++    head = tl.program_id(1)
++    s = tl.arange(0, S)
++    dim = tl.arange(0, D)
++    pos = tl.load(POS + row * PS)
++    req = tl.load(REQ + row)
++    live = (s * B <= pos) & (req >= 0) & (req < NREQ)
++    flat = (s * M + row) * H + head
++    l = tl.load(L + flat, live, -float("inf"))
++    top = tl.max(l, 0)
++    w = tl.where(live & (top != -float("inf")), tl.exp2(l - top), 0.0)
++    a = tl.load(O + flat[:, None] * D + dim[None, :], live[:, None], 0.0)
++    value = (tl.sum(a * w[:, None], 0) / tl.maximum(tl.sum(w, 0), 1e-20)).to(
++        tl.bfloat16
++    )
++    gate = tl.load(GATE + row * GS0 + head * GS1 + dim).to(tl.float32)
++    tl.store(Y + row * YS0 + head * YS1 + dim, value.to(tl.float32) * tl.sigmoid(gate))
++
++
++def attend(q, k, v, table, requests, positions, gate, out, scale):
++    m, h, d = q.shape
++    s, b, r = 16, 32, 4
++    group = h // k.shape[2]
++    assert m % 8 == 0 and group in (4, 8) and d == 256
++    partial = torch.empty(s, m, h, d, device=q.device, dtype=torch.float32)
++    lse = torch.empty(s, m, h, device=q.device, dtype=torch.float32)
++    _partial[(m // r, k.shape[2], s)](
++        q,
++        k,
++        v,
++        table,
++        requests,
++        positions,
++        partial,
++        lse,
++        *q.stride()[:2],
++        *k.stride()[:3],
++        *v.stride()[:3],
++        table.stride(0),
++        positions.stride(0),
++        k.shape[1],
++        k.shape[0],
++        m,
++        h,
++        group,
++        d,
++        table.shape[0],
++        s,
++        r,
++        b,
++        scale,
++        num_warps=4,
++        num_stages=1,
++    )
++    _merge[(m, h)](
++        partial,
++        lse,
++        positions,
++        requests,
++        gate,
++        out,
++        positions.stride(0),
++        *gate.stride()[:2],
++        *out.stride()[:2],
++        m,
++        h,
++        d,
++        table.shape[0],
++        s,
++        b,
++        num_warps=2,
++    )
++    return out
+diff --git a/vllm/models/qwen4_exp/xpu/ops/w4a16_mlp.py b/vllm/models/qwen4_exp/xpu/ops/w4a16_mlp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec9a271c319ec08350c81c322bd82bae8fbac0b7
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ops/w4a16_mlp.py
+@@ -0,0 +1,127 @@
++"""Small-row local shared MLP and router projection from loaded Avesed weights."""
++
++import os
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _unpack(
++    Y,
++    ROUTER,
++    ACT,
++    GATE,
++    M: tl.constexpr,
++    I: tl.constexpr,
++    STRIDE: tl.constexpr,
++    B: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col = tl.arange(0, B)
++    src = Y + row * STRIDE
++    logits = tl.load(src + col, col < 256, 0)
++    tl.store(ROUTER + row * 256 + col, logits, col < 256)
++    g = tl.load(src + 256 + col, col < I, 0).to(tl.float32)
++    u = tl.load(src + 256 + I + col, col < I, 0).to(tl.float32)
++    v = (g * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32) * u
++    tl.store(ACT + row * I + col, v, col < I)
++    scalar = tl.load(src + 256 + 2 * I).to(tl.float32)
++    tl.store(GATE + row, tl.sigmoid(scalar).to(tl.bfloat16))
++
++
++@triton.jit
++def _combine(SHARED, GATE, ROUTED, OUT, H: tl.constexpr, B: tl.constexpr):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * B + tl.arange(0, B)
++    s = tl.load(SHARED + row * H + col).to(tl.float32)
++    g = tl.load(GATE + row).to(tl.float32)
++    r = tl.load(ROUTED + row * H + col).to(tl.float32)
++    tl.store(OUT + row * H + col, (s * g).to(tl.bfloat16).to(tl.float32) + r)
++
++
++_W4A16_FUSED_ROUTE = os.getenv("QWEN4_XPU_W4A16_FUSED_ROUTE", "1") == "1"
++
++
++def _fused_route_eligible(layer, impl):
++    """Plain softmax top-8 routing that the fused route reproduces."""
++    ok = getattr(layer, "_fused_route_ok", None)
++    if ok is None:
++        from vllm.model_executor.layers.fused_moe.router.fused_topk_router import FusedTopKRouter
++        from vllm._aiter_ops import rocm_aiter_ops
++
++        router = layer.experts.router
++        ok = (
++            _W4A16_FUSED_ROUTE
++            and type(router) is FusedTopKRouter
++            and router.scoring_func == "softmax"
++            and router.renormalize
++            and router.top_k == 8
++            and router.global_num_experts == 256
++            and router.eplb_state is None
++            and not rocm_aiter_ops.is_fused_moe_enabled()
++            and layer.gate.out_dtype is None
++            and impl.n_experts_per_token == 8
++        )
++        layer._fused_route_ok = ok
++    return ok and layer.experts.router.capture_fn is None and getattr(
++        layer.experts.router, "_routing_replay_out", None) is None
++
++
++def run(layer, x):
++    from vllm.distributed.parallel_state import get_tp_group
++
++    m, h = x.shape
++    w, down = layer._packed_shared_weights
++    i = down.shape[1]
++    projection = torch.nn.functional.linear(x, w)
++    runner = layer.experts
++    impl = runner.routed_experts.quant_method.moe_kernel.fused_experts.fused_moe_impl
++    from vllm_xpu_kernels import qwen4_w4a16
++
++    if m <= 32 and i in (128, 256) and _fused_route_eligible(layer, impl) and qwen4_w4a16.compatible_shape(impl, x):
++        from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
++        from .moe_route_epilogue import route
++
++        weights, ids, act, gate, meta, src, rev = route(projection, m, i, get_moe_padding_mask(m))
++        output = torch.empty_like(x)
++        qwen4_w4a16.load("routed")
++        qwen4_w4a16.routed_queued(impl, x, meta, src, rev, weights, output, 4, act, down, gate)
++        torch.distributed.all_reduce(output, group=get_tp_group().device_group)
++        return output
++    logits = x.new_empty(m, 256)
++    act = x.new_empty(m, i)
++    gate = x.new_empty(m)
++    _unpack[(m,)](
++        projection,
++        logits,
++        act,
++        gate,
++        m,
++        i,
++        projection.stride(0),
++        max(256, i),
++        num_warps=4,
++    )
++    if layer.gate.out_dtype is not None:
++        logits = logits.to(layer.gate.out_dtype)
++    runner = layer.experts
++    weights, ids = runner.router.select_experts(
++        hidden_states=x,
++        router_logits=logits,
++        topk_indices_dtype=torch.int32,
++        input_ids=None,
++    )
++    shared = torch.nn.functional.linear(act, down)
++    from vllm_xpu_kernels import qwen4_w4a16
++
++    impl = runner.routed_experts.quant_method.moe_kernel.fused_experts.fused_moe_impl
++    output = torch.empty_like(x)
++    if not qwen4_w4a16._REFERENCE_ORDER and qwen4_w4a16.compatible(impl,x,ids):
++        qwen4_w4a16.load("routed")
++        qwen4_w4a16.routed(impl,x,ids,weights,output,1,4,shared,gate)
++    else:
++        routed = runner.routed_experts.forward_modular(x=x,topk_weights=weights,topk_ids=ids)
++        _combine[(m,h//256)](shared,gate,routed,output,h,256,num_warps=4)
++    torch.distributed.all_reduce(output, group=get_tp_group().device_group)
++    return output
+diff --git a/vllm/models/qwen4_exp/xpu/qsa.py b/vllm/models/qwen4_exp/xpu/qsa.py
+index 2b6a2e2790636ec1ee27f4ca49d73838d2d360d8..5cbb8c5103522bcc1d0f0eb5f704b39ad64362e6 100644
+--- a/vllm/models/qwen4_exp/xpu/qsa.py
++++ b/vllm/models/qwen4_exp/xpu/qsa.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """XPU QSA owner.
+ 
+ XPU copy of `nvidia/qsa.py`. Decode and prefill rows both run the Triton
+@@ -19,6 +20,8 @@ from transformers import Qwen4ExpTextConfig
+ import vllm.envs as envs
+ from vllm import _custom_ops as ops
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
++from vllm.config.compilation import CUDAGraphMode
++from .ops.qsa_dense_prefill import attend as attend_dense_prefix
+ from vllm.config import VllmConfig, get_current_vllm_config_or_none
+ from vllm.config.cache import CacheDType
+ from vllm.distributed import get_tensor_model_parallel_world_size
+@@ -632,6 +635,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         value: torch.Tensor,
+         output: torch.Tensor,
+         output_gate: torch.Tensor,
++        ready_query: torch.Tensor | None = None,
+     ) -> None:
+         metadata = get_forward_context().attn_metadata
+         if isinstance(metadata, list):
+@@ -674,10 +678,21 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         )
+         main_kv_cache = self.kv_cache
+         slot_mapping = main_metadata.slot_mapping
++        ctx = get_forward_context()
++        dense_prefix = (
++            ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL
++            and not torch.xpu.is_current_stream_capturing()
++            and self.q_dtype == torch.bfloat16
++            and main_kv_cache.dtype == torch.bfloat16
++            and self.impl.cache_head_size == 256
++            and not self.indexer.skip_topk
++            and indexer_metadata.num_decodes == 0
++            and num_tokens >= 16
++            and indexer_metadata.max_seq_len <= self.indexer.token_topk
++            and self.topk_positions_buffer is None
++        )
+         selected = self.indexer(
+-            projected_qk,
+-            positions,
+-            self.topk_indices_buffer[:num_tokens],
++            projected_qk, positions, self.topk_indices_buffer[:num_tokens], dense_prefix=dense_prefix, ready_query=ready_query
+         )
+         if selected.shape != (num_tokens, self.indexer.block_topk):
+             raise RuntimeError("QSA indexer returned an invalid selection shape")
+@@ -694,6 +709,23 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.impl.do_kv_cache_update(
+             self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
+         )
++        if dense_prefix:
++            key_cache, value_cache = main_kv_cache.transpose(1, 2).split(
++                self.impl.cache_head_size, dim=-1
++            )
++            query = query[:num_tokens]
++            attend_dense_prefix(
++                query,
++                key_cache,
++                value_cache,
++                main_metadata.block_table,
++                indexer_metadata.query_start_loc,
++                selected_positions,
++                output_gate[:num_tokens].view_as(query),
++                output[:num_tokens],
++                main_metadata.max_query_len,
++            )
++            return
+         if query.dtype != self.q_dtype:
+             query = query[:num_tokens].to(self.q_dtype)
+         self.impl.forward(
+@@ -709,11 +741,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             positions=selected_positions,
+         )
+ 
+-    def forward(
+-        self,
+-        positions: torch.Tensor,
+-        hidden_states: torch.Tensor,
+-    ) -> torch.Tensor:
++    def _project_qkv_indexer(
++        self, hidden_states: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
+         qkv, _ = self.qkv_proj(hidden_states)
+         if self.fuse_indexer_projection:
+             qkv, projected_qk = qkv.split(
+@@ -721,12 +751,34 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             )
+         else:
+             projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
++        return qkv, projected_qk
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++    ) -> torch.Tensor:
++        qkv, projected_qk = self._project_qkv_indexer(hidden_states)
+         num_tokens = hidden_states.shape[0]
+-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+-        assert gate is not None
+-        query = q.view(num_tokens, self.num_heads, self.head_dim)
+-        key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+-        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
++        ready_query = None
++        rope = self.rotary_emb
++        if (positions.ndim == 2 and positions.shape[0] == 3 and qkv.dtype == torch.bfloat16
++            and qkv.stride(1) == projected_qk.stride(1) == 1 and self.num_kv_heads == 1
++            and self.head_dim == 256 and rope.rotary_dim == 64 and rope.is_neox_style
++            and getattr(rope,"mrope_interleaved",False) and tuple(rope.mrope_section) == (11,11,10)
++            and self.indexer.index_n_heads == 4 and self.indexer.index_head_dim == 128
++            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon == self.indexer.q_layernorm.variance_epsilon):
++            from .ops.qsa_qkv_prepare import prepare
++            cos = rope._match_cos_sin_cache_dtype(qkv)
++            need_index = not self.indexer.skip_topk and not get_forward_context().additional_kwargs.get("short_qsa",False)
++            query,key,value,gate,ready_query = prepare(qkv,projected_qk,self.q_norm.weight,self.k_norm.weight,
++                    self.indexer.q_layernorm.weight,cos,positions,self.num_heads,self.q_norm.variance_epsilon,need_index)
++        else:
++            q,k,v,gate = self._project_qkv_gate(qkv,positions)
++            assert gate is not None
++            query=q.view(num_tokens,self.num_heads,self.head_dim)
++            key=k.view(num_tokens,self.num_kv_heads,self.head_dim)
++            value=v.view(num_tokens,self.num_kv_heads,self.head_dim)
+         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+         self._run_qsa(
+             projected_qk,
+@@ -736,6 +788,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             value,
+             attn_output,
+             gate,
++            ready_query,
+         )
+         flat_output = attn_output.view(num_tokens, -1)
+         output, _ = self.o_proj(flat_output)
+diff --git a/vllm/models/qwen4_exp/xpu/qsa_indexer.py b/vllm/models/qwen4_exp/xpu/qsa_indexer.py
+index cce6349956710bb04f6eefd1759af57d0cfec401..ddd5056616947454f474f3135a18f27500480769 100644
+--- a/vllm/models/qwen4_exp/xpu/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/xpu/qsa_indexer.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """Qwen4Exp weight-free QSA indexer (XPU).
+ 
+ XPU copy of `nvidia/qsa_indexer.py`.
+@@ -179,63 +180,30 @@ class QSAIndexer(nn.Module):
+         )
+         return raw, compressed
+ 
+-    def forward(
+-        self,
+-        projected_qk: torch.Tensor,
+-        positions: torch.Tensor,
+-        out: torch.Tensor | None = None,
+-    ) -> torch.Tensor:
+-        """Update indexer caches and select compressed blocks from pre-projected Q/K.
+-
+-        Returns the selection `[num_tokens, block_topk]`: each row's top-k
+-        compressed block IDs (request-relative, valid entries first, -1
+-        padded). Attention covers those blocks' tokens plus the open group's
+-        causal tail, which follows from the row's query position.
+-        """
+-        metadata = self._metadata()
+-        if metadata is None:
+-            # Preserve step-0 indices when later MTP steps reuse the buffer.
+-            if self.skip_topk and out is not None:
+-                return out
+-            result = torch.full(
+-                (projected_qk.shape[0], self.block_topk),
+-                -1,
+-                dtype=torch.int32,
+-                device=projected_qk.device,
+-            )
+-            if out is not None:
+-                out.copy_(result)
+-                return out
+-            return result
+-
+-        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+-        from .ops.qsa_indexer import (
+-            qsa_select_paged_decode,
+-            qsa_select_paged_prefill,
+-        )
+-
+-        raw_metadata, compressed_metadata = metadata
+-        num_tokens = raw_metadata.num_actual_tokens
+-        projected_qk = projected_qk[:num_tokens]
+-        positions = positions[..., :num_tokens]
+-
+-        projected_q, raw_keys = projected_qk.split(
++    def _split_projected_qk(
++        self, projected_qk: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        return projected_qk.split(
+             (
+                 self.index_n_heads * self.index_head_dim,
+                 self.index_kv_heads * self.index_head_dim,
+             ),
+             dim=-1,
+         )
+-        raw_key_state_cache = self.raw_key_cache
+-        compressed_key_cache = self.compressed_key_cache.kv_cache
+ 
+-        q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
+-        q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
+-        q = apply_qsa_rope(self.rotary_emb, positions, q)
+-        q = q.to(self.indexer_dtype)
++    def _store_keys(
++        self,
++        raw_keys: torch.Tensor,
++        positions: torch.Tensor,
++        raw_metadata: QSAIndexerMetadata,
++        compressed_metadata: QSAIndexerMetadata,
++    ) -> None:
++        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+ 
+-        raw_key_cache = raw_key_state_cache.key_cache
+-        rope_position_cache = raw_key_state_cache.rope_position_cache
++        compressed_key_cache = self.compressed_key_cache.kv_cache
++
++        raw_key_cache = self.raw_key_cache.key_cache
++        rope_position_cache = self.raw_key_cache.rope_position_cache
+         if rope_position_cache is None:
+             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(
+                 -1, 1, 3
+@@ -256,6 +224,21 @@ class QSAIndexer(nn.Module):
+             self.compress_ratio,
+             rope_position_cache,
+         )
++        rope = self.rotary_emb
++        if (
++            rope_position_cache is not None and self.index_head_dim == 128
++            and self.indexer_dtype == torch.bfloat16 and raw_keys.ndim == 2
++            and getattr(rope, "mrope_interleaved", False) and rope.is_neox_style
++            and rope.rotary_dim == 64 and len(rope.mrope_section) == 3
++        ):
++            from .ops.qsa_history import commit
++            cos = rope._match_cos_sin_cache_dtype(raw_keys)
++            if cos.is_contiguous() and cos.shape[1] == 64:
++                commit(pooled, first_positions, self.k_layernorm.weight, cos, raw_keys,
++                       position_rows, raw_key_cache, rope_position_cache, compressed_key_cache,
++                       raw_metadata.slot_mapping, compressed_metadata.slot_mapping,
++                       rope.mrope_section, self.k_layernorm.variance_epsilon)
++                return
+         compressed_keys = self.k_layernorm(
+             pooled.reshape(-1, self.index_head_dim)
+         ).reshape(-1, 1, self.index_head_dim)
+@@ -285,11 +268,70 @@ class QSAIndexer(nn.Module):
+                 position_rows,
+             )
+ 
++    def forward(
++        self,
++        projected_qk: torch.Tensor,
++        positions: torch.Tensor,
++        out: torch.Tensor | None = None,
++        dense_prefix: bool = False,
++        ready_query: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """Update indexer caches and select compressed blocks from pre-projected Q/K.
++
++        Returns the selection `[num_tokens, block_topk]`: each row's top-k
++        compressed block IDs (request-relative, valid entries first, -1
++        padded). Attention covers those blocks' tokens plus the open group's
++        causal tail, which follows from the row's query position.
++        """
++        metadata = self._metadata()
++        if metadata is None:
++            # Preserve step-0 indices when later MTP steps reuse the buffer.
++            if self.skip_topk and out is not None:
++                return out
++            result = torch.full(
++                (projected_qk.shape[0], self.block_topk),
++                -1,
++                dtype=torch.int32,
++                device=projected_qk.device,
++            )
++            if out is not None:
++                out.copy_(result)
++                return out
++            return result
++
++        from .ops.qsa_indexer import (
++            qsa_select_paged_decode,
++            qsa_select_paged_prefill,
++        )
++
++        raw_metadata, compressed_metadata = metadata
++        num_tokens = raw_metadata.num_actual_tokens
++        projected_q, raw_keys = self._split_projected_qk(projected_qk[:num_tokens])
++        positions = positions[..., :num_tokens]
++        if dense_prefix or get_forward_context().additional_kwargs.get(
++            "short_qsa", False
++        ):
++            # All visible blocks fit. Short-prefix attention addresses their pages
++            # directly. The next long-context replay still needs indexer keys.
++            self._store_keys(raw_keys, positions, *metadata)
++            assert out is not None
++            return out
+         if self.skip_topk:
+             if out is None:
+                 raise RuntimeError("QSA top-k reuse requires an output buffer")
++            self._store_keys(raw_keys, positions, *metadata)
+             return out
+ 
++        if ready_query is None:
++            q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
++            q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
++            q = apply_qsa_rope(self.rotary_emb, positions, q)
++        else:
++            q = ready_query[:num_tokens]
++        q = q.to(self.indexer_dtype)
++        self._store_keys(raw_keys, positions, *metadata)
++        compressed_key_cache = self.compressed_key_cache.kv_cache
++
+         if out is None:
+             out = torch.empty(
+                 num_tokens, self.block_topk, dtype=torch.int32, device=q.device
+@@ -307,10 +349,15 @@ class QSAIndexer(nn.Module):
+             if num_decodes * decode_query_len != num_decode_tokens:
+                 raise ValueError("QSA decode rows must form a uniform request batch")
+             decode_slice = slice(0, num_decode_tokens)
++            table = compressed_metadata.block_table[:num_decodes]
++            cap = get_forward_context().additional_kwargs.get("qsa_graph_cap", 0)
++            if cap:
++                tokens_per_page = compressed_key_cache.shape[1] * self.compress_ratio
++                table = table[:, :(cap + tokens_per_page - 1) // tokens_per_page]
+             qsa_select_paged_decode(
+                 q[decode_slice],
+                 compressed_key_cache,
+-                compressed_metadata.block_table[:num_decodes],
++                table,
+                 visible_blocks[decode_slice],
+                 self.token_topk,
+                 self.compress_ratio,
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index dfbb2eddfe6676715322ca1b4751cfebdc09900a..7fce2fcb9e49524fa889715c62985ab6f5fcd86c 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -1,7 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ import gc
+ import itertools
++import os
+ from collections import defaultdict
+ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+ from contextlib import ExitStack
+@@ -35,7 +37,7 @@ from vllm.distributed.parallel_state import (
+     graph_capture,
+     is_global_first_rank,
+ )
+-from vllm.forward_context import BatchDescriptor, set_forward_context
++from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+ from vllm.logger import init_logger
+ from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+ from vllm.model_executor.offloader.base import get_offloader
+@@ -87,6 +89,8 @@ class BatchExecutionDescriptor:
+     num_active_loras: int = 0
+     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
+     num_ubatches: int = 1
++    short_qsa: bool = False
++    qsa_context_cap: int = 0
+ 
+ 
+ def make_cudagraph_stats(
+@@ -652,6 +656,36 @@ class ModelCudaGraphManager(CudaGraphManager):
+             varlen_decode=varlen_decode,
+             ubatch_runner=ubatch_runner,
+         )
++        self.short_qsa_descriptors = {}
++        self.bounded_qsa_descriptors = {}
++        text = vllm_config.model_config.hf_text_config
++        if (
++            os.getenv("QWEN4_XPU_SHORT_QSA", "1") == "1"
++            and getattr(text, "model_type", "") in ("qwen4_exp_text", "qwen4_moe_text")
++            and getattr(text, "indexer_budget", None) == 2048
++            and self.tp_size in (2, 4)
++            and vllm_config.parallel_config.data_parallel_size == 1
++        ):
++            descs = self._capture_descs.get(CUDAGraphMode.FULL, [])
++            self.short_qsa_descriptors = {
++                d: replace(d, short_qsa=True)
++                for d in descs
++                if d.uniform_token_count == 8 and d.num_ubatches == 1
++            }
++            self.bounded_qsa_descriptors = {
++                d: replace(d, qsa_context_cap=32768) for d in self.short_qsa_descriptors
++            }
++            # Keep each short descriptor beside its full-context peer. The
++            # startup memory estimator samples the largest descriptors first.
++            descs[:] = [
++                v
++                for full in descs
++                for v in (
++                    (full, self.short_qsa_descriptors[full], self.bounded_qsa_descriptors[full])
++                    if full in self.short_qsa_descriptors
++                    else (full,)
++                )
++            ]
+         self.hidden_states: torch.Tensor | None = None
+         self.aux_hidden_states: list[torch.Tensor] = []
+         self.use_aux_hidden_state_outputs = False
+@@ -844,6 +878,8 @@ class ModelCudaGraphManager(CudaGraphManager):
+                     batch_descriptor=batch_descriptor,
+                     is_padding=is_padding,
+                 ):
++                    get_forward_context().additional_kwargs["short_qsa"] = desc.short_qsa
++                    get_forward_context().additional_kwargs["qsa_graph_cap"] = desc.qsa_context_cap
+                     if cg_mode == CUDAGraphMode.PIECEWISE:
+                         # PIECEWISE graph (compiled PW or breakable, chosen inside
+                         # run_pw_graph).

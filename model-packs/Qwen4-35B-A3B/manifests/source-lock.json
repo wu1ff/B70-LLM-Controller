@@ -1,0 +1,61 @@
+{
+  "platform": "linux/amd64",
+  "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:1.0.0",
+  "release_tag": "qwen4-35b-a3b-v1.0.0",
+  "base_image": "vllm/vllm-openai-xpu@sha256:b3c962a496f75c8dc0aa1750ee6971273a8756dc9d2ca996ed51d531700f4347",
+  "patch_series": "patches/series.tsv",
+  "build_input_checksums": "manifests/build-inputs.sha256",
+  "vllm": {
+    "repository": "https://github.com/vllm-project/vllm",
+    "commit": "c605d5447f77d9d28d904b2abf86889fa59e80e5",
+    "source_archive": "https://codeload.github.com/vllm-project/vllm/tar.gz/c605d5447f77d9d28d904b2abf86889fa59e80e5",
+    "wheel_version": "0.35.0rc1+gc605d54471939.xpu",
+    "upstream_pulls": [
+      {
+        "number": 71659,
+        "url": "https://github.com/vllm-project/vllm/pull/71659",
+        "author": "Thien Tran (gau-nernst)",
+        "contributors": ["minedec", "Bugen Zhao", "wufann", "billishyahao", "Hongxia Yang"],
+        "head": "90d317c06a31765c1ab8326ac1afe60533be01a4",
+        "included_commit": "937ab3837e9b19af5e79681c800e3c2edd3920e5"
+      },
+      {
+        "number": 71939,
+        "url": "https://github.com/vllm-project/vllm/pull/71939",
+        "author": "Artur Fierka (afierka-intel)",
+        "applied_commit": "b4116a4828cdda5a7a549f9cc0156f59b88f0246",
+        "commit_parent": "90d317c06a31765c1ab8326ac1afe60533be01a4",
+        "git_patch_id": "eb4089ffee097549459590e593fc2a5246f55865"
+      }
+    ]
+  },
+  "vllm_xpu_kernels": {
+    "repository": "https://github.com/vllm-project/vllm-xpu-kernels",
+    "commit": "671f1202eb76a565406e915eab45c02ea76fadd5",
+    "source_archive": "https://codeload.github.com/vllm-project/vllm-xpu-kernels/tar.gz/671f1202eb76a565406e915eab45c02ea76fadd5",
+    "inherited_wheel_version": "0.1.18"
+  },
+  "sycl_tla": {
+    "repository": "https://github.com/intel/sycl-tla",
+    "commit": "7b56b936b87f799f80dde60c2fd8d11c1128cebb",
+    "source_archive": "https://codeload.github.com/intel/sycl-tla/tar.gz/7b56b936b87f799f80dde60c2fd8d11c1128cebb"
+  },
+  "toolchain": {
+    "source_image": "intel/deep-learning-essentials@sha256:f5a3127b3bc4e856defe185dffa827aee4bc359b8705e766ce3d0f578a969477",
+    "oneapi_dpcpp": "2026.1.1",
+    "tbb": "2023.1",
+    "umf": "1.1",
+    "target": "spir64",
+    "cxx_abi": 1
+  },
+  "runtime": {
+    "python": "3.14.10",
+    "torch": "2.15.0+xpu",
+    "torch_commit": "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e",
+    "triton": "3.9.0+xpu",
+    "triton_xpu": "3.9.0",
+    "transformers_wheel": "transformers-5.25.1-py3-none-any.whl",
+    "oneccl": "2022.1.2",
+    "omix": "0.4.1"
+  }
+}

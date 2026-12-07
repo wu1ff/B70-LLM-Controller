@@ -1,0 +1,5 @@
+9420e05d9b464f433e8deb8eb0754c9a6568c3eaacd49628ced98fc55c643506  inputs/vllm.tar.gz
+de79b75f77e9f7272554c50d6c8df846ce7960f1290c0708f55e01f72c0894c3  inputs/vllm-xpu-kernels.tar.gz
+820b1953977156f12c48d5555a951f3dde2adaaf499612a1f9fe61b91e73fd22  inputs/sycl-tla.tar.gz
+9fa2d4745d7adc0162afcd0a9b520dd8eed3b1e354c44e820c637abc1c0d821c  inputs/transformers-5.25.1-py3-none-any.whl
+be7fa7c3c74c2ba2b8e1b50b0a61e37986441727899e25f3545636bde157c083  inputs/toolchain/compiler/latest/bin/icpx

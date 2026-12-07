@@ -1,0 +1,6 @@
+vllm	001-qwen4-xpu-upstream/71939-upstream.patch
+vllm	002-disk-backed-ple/disk-backed-ple.patch
+vllm	003-qwen4-xpu-target/qwen4-xpu-target.patch
+vllm	004-dflash2-and-verification/dflash2-and-verification.patch
+xpu-kernels	005-w4a16-kernel-integration/w4a16-kernel-integration.patch
+xpu-kernels	006-qwen4-native-extensions/qwen4-native-extensions.patch

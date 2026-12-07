@@ -1,0 +1,1650 @@
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a4d773d0ccadddf1a7d5424b2424612624..dbc3092a4756174fd668326538330d26701d8eef 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -1,10 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ """A layer that compute logits from hidden_stats."""
+ 
+ from collections.abc import Callable
++import os
+ from functools import cache
+ 
++_DFLASH2_FUSED = os.getenv("QWEN4_XPU_DFLASH2_FUSED","1") == "1"
++_DFLASH2_VOCAB_TOPK = os.getenv("QWEN4_XPU_DFLASH2_VOCAB_TOPK", "1") == "1"
++
+ import torch
+ import torch.nn.functional as F
+ 
+@@ -303,6 +308,24 @@ class LogitsProcessor(PluggableLayer):
+ 
+         self._mask_outside_vocab(logits, lm_head)
+ 
++        if (
++            _DFLASH2_VOCAB_TOPK
++            and _DFLASH2_FUSED
++            and not return_log_probs
++            and k == 16
++            and logits.is_xpu
++            and logits.dtype == torch.bfloat16
++            and logits.dim() == 2
++            and logits.stride(1) == 1
++            and self.scale == 1.0
++            and self.soft_cap is None
++        ):
++            from vllm.model_executor.models.dflash2_vocab_topk import top16
++
++            return top16(
++                logits, lm_head.shard_indices.org_vocab_start_index, lm_head.tp_size
++            )
++
+         if return_log_probs:
+             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+             if lm_head.tp_size > 1:
+@@ -314,11 +337,24 @@ class LogitsProcessor(PluggableLayer):
+ 
+         values, ids = _topk(logits, k)
+         # Convert shard-local indices to global vocab indices.
+-        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
++        offset = lm_head.shard_indices.org_vocab_start_index
++        if (
++            _DFLASH2_FUSED
++            and values.is_xpu
++            and values.dtype == torch.bfloat16
++            and lm_head.tp_size > 1
++            and k == 16
++            and not return_log_probs
++        ):
++            from vllm.model_executor.models.dflash2_vocab_gather import exchange
+ 
++            values, ids = exchange(values, ids, offset)
++        else:
++            ids = ids.to(torch.int64) + offset
++            if lm_head.tp_size > 1:
++                values = tensor_model_parallel_all_gather(values, dim=-1)
++                ids = tensor_model_parallel_all_gather(ids,dim=-1)
+         if lm_head.tp_size > 1:
+-            values = tensor_model_parallel_all_gather(values, dim=-1)
+-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+             values, selected = _topk(values, k)
+             ids = ids.gather(-1, selected)
+ 
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 4ebf0d59250cd997e73dbac95d632c6973b9c544..56a02ab67d1d992bc15d1feb258597c663abacbf 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ import json
+ from typing import TYPE_CHECKING, Literal, TypeVar
+ 
+@@ -1672,11 +1673,20 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+             "ngram",
+             "ngram_gpu",
+         }:
+-            raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++            from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
++                DFlash2SpeculatorConfig,
+             )
+ 
++            if not (
++                current_platform.is_xpu()
++                and type(spec_config.speculator_config) is DFlash2SpeculatorConfig
++                and parallel_config.pipeline_parallel_size == 1
++            ):
++                raise NotImplementedError(
++                    "Qwen4Exp supports native MTP, linear n-gram proposers, "
++                    "and DFlash2 on XPU with PP=1"
++                )
++
+ 
+ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
+     """Apply the attention contract declared by a ColQwen3.5 checkpoint."""
+diff --git a/vllm/model_executor/models/dflash2_vocab_gather.py b/vllm/model_executor/models/dflash2_vocab_gather.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b371893e7084296c9bbce3e8d24175932d2128a9
+--- /dev/null
++++ b/vllm/model_executor/models/dflash2_vocab_gather.py
+@@ -0,0 +1,34 @@
++"""Lossless BF16/index transport for the drafter's vocabulary-parallel top-k."""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.distributed import tensor_model_parallel_all_gather
++
++
++@triton.jit
++def _pack(V, I, P, N: tl.constexpr, OFFSET: tl.constexpr, B: tl.constexpr):
++    i = tl.program_id(0) * B + tl.arange(0, B)
++    v = tl.load(V + i, i < N, 0).to(tl.uint16, bitcast=True).to(tl.int64)
++    idx = tl.load(I + i, i < N, 0).to(tl.int64) + OFFSET
++    tl.store(P + i, (idx << 16) | v, i < N)
++
++
++@triton.jit
++def _unpack(P, V, I, N: tl.constexpr, B: tl.constexpr):
++    i = tl.program_id(0) * B + tl.arange(0, B)
++    p = tl.load(P + i, i < N, 0)
++    tl.store(I + i, p >> 16, i < N)
++    tl.store(V + i, (p & 65535).to(tl.uint16).to(tl.bfloat16, bitcast=True), i < N)
++
++
++def exchange(values, ids, offset):
++    p = torch.empty_like(ids, dtype=torch.int64, memory_format=torch.contiguous_format)
++    n = p.numel()
++    _pack[(triton.cdiv(n, 128),)](
++        values.contiguous(), ids.contiguous(), p, n, offset, 128, num_warps=2
++    )
++    g = tensor_model_parallel_all_gather(p, dim=-1).contiguous()
++    v = torch.empty_like(g, dtype=torch.bfloat16)
++    i = torch.empty_like(g)
++    _unpack[(triton.cdiv(g.numel(), 128),)](g, v, i, g.numel(), 128, num_warps=2)
++    return v, i
+diff --git a/vllm/model_executor/models/dflash2_vocab_topk.py b/vllm/model_executor/models/dflash2_vocab_topk.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..63bf75ae9cd698ff8b0bfcfea2544b4a71ae9f8f
+--- /dev/null
++++ b/vllm/model_executor/models/dflash2_vocab_topk.py
+@@ -0,0 +1,103 @@
++"""drafter vocabulary top-16 (descending value, ascending vocabulary id on ties).
++
++Replaces two torch.topk launches and the packed-candidate unpack around the
++lossless cross-rank candidate exchange. Selected values are the original BF16 logits.
++Each stage selects with one int32 max per step: the key holds the order-preserving
++BF16 bits above the complement of the candidate position, and candidate positions
++increase with vocabulary id among equal values.
++"""
++import torch
++from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.triton_utils import tl, triton
++
++_CH = 1024
++
++
++@triton.jit
++def _key(bits, pos):
++    # bits: int32 holding BF16 bits; order-preserving signed 16-bit value.
++    neg = (bits & 0x8000) != 0
++    o = tl.where(neg, (~bits) & 0xFFFF, bits | 0x8000) - 0x8000
++    return o * 65536 + (65535 - pos)
++
++
++@triton.jit
++def _bits(key):
++    o = (key >> 16) + 0x8000
++    return tl.where((o & 0x8000) != 0, o & 0x7FFF, (~o) & 0xFFFF)
++
++
++@triton.jit
++def _partial(X, K, N: tl.constexpr, STRIDE: tl.constexpr, CH: tl.constexpr, C: tl.constexpr):
++    row = tl.program_id(0)
++    c = tl.program_id(1)
++    pos = tl.arange(0, CH)
++    offs = c * CH + pos
++    b = tl.load(X + row * STRIDE + offs, offs < N, float("-inf")).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
++    key = _key(b, pos)
++    k = tl.arange(0, 16)
++    out = tl.zeros((16,), tl.int32)
++    for t in tl.static_range(16):
++        m = tl.max(key, 0)
++        out = tl.where(k == t, m, out)
++        key = tl.where(key == m, -2147483648, key)
++    # Keep the BF16 bits and the chunk-local id.
++    tl.store(K + (row * C + c) * 16 + k, (_bits(out) << 16) | (65535 - (out & 0xFFFF)))
++
++
++@triton.jit
++def _merge_pack(K, P, OFFSET, C: tl.constexpr, CP: tl.constexpr, CH: tl.constexpr):
++    row = tl.program_id(0)
++    j = tl.arange(0, CP)
++    rec = tl.load(K + row * C * 16 + j, j < C * 16, 0)
++    bits = (rec >> 16) & 0xFFFF
++    key = tl.where(j < C * 16, _key(bits, j), -2147483648)
++    k = tl.arange(0, 16)
++    out = tl.zeros((16,), tl.int64)
++    for t in tl.static_range(16):
++        m = tl.max(key, 0)
++        p = 65535 - (m & 0xFFFF)
++        r = tl.sum(tl.where(j == p, rec, 0), 0)
++        gid = (p // 16) * CH + (r & 0xFFFF) + OFFSET
++        out = tl.where(k == t, (gid.to(tl.int64) << 16) | ((r >> 16) & 0xFFFF).to(tl.int64), out)
++        key = tl.where(key == m, -2147483648, key)
++    tl.store(P + row * 16 + k, out)
++
++
++@triton.jit
++def _final(P, VALS, IDS, W: tl.constexpr):
++    row = tl.program_id(0)
++    j = tl.arange(0, W)
++    p = tl.load(P + row * W + j)
++    bits = (p & 65535).to(tl.int32)
++    key = _key(bits, j)
++    k = tl.arange(0, 16)
++    ov = tl.zeros((16,), tl.float32)
++    oi = tl.zeros((16,), tl.int64)
++    for t in tl.static_range(16):
++        m = tl.max(key, 0)
++        q = 65535 - (m & 0xFFFF)
++        sel = tl.sum(tl.where(j == q, p, 0), 0)
++        v = (sel & 65535).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
++        ov = tl.where(k == t, v, ov)
++        oi = tl.where(k == t, sel >> 16, oi)
++        key = tl.where(key == m, -2147483648, key)
++    tl.store(VALS + row * 16 + k, ov)
++    tl.store(IDS + row * 16 + k, oi)
++
++
++def top16(logits: torch.Tensor, offset: int, tp_size: int) -> tuple[torch.Tensor, torch.Tensor]:
++    """Returns (global ids int64 [rows, 16], float32 values [rows, 16])."""
++    rows, n = logits.shape
++    c = triton.cdiv(n, _CH)
++    dev = logits.device
++    keys = torch.empty(rows, c * 16, dtype=torch.int32, device=dev)
++    _partial[(rows, c)](logits, keys, n, logits.stride(0), _CH, c, num_warps=1)
++    packed = torch.empty(rows, 16, dtype=torch.int64, device=dev)
++    _merge_pack[(rows,)](keys, packed, offset, c, triton.next_power_of_2(c * 16), _CH, num_warps=4)
++    if tp_size > 1:
++        packed = tensor_model_parallel_all_gather(packed, dim=-1).contiguous()
++    vals = torch.empty(rows, 16, dtype=torch.float32, device=dev)
++    ids = torch.empty(rows, 16, dtype=torch.int64, device=dev)
++    _final[(rows,)](packed, vals, ids, packed.shape[1], num_warps=1)
++    return ids, vals
+diff --git a/vllm/model_executor/models/dflash2_xpu_conv.py b/vllm/model_executor/models/dflash2_xpu_conv.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..32938a4b65c02ca44f13e808753853fc80649965
+--- /dev/null
++++ b/vllm/model_executor/models/dflash2_xpu_conv.py
+@@ -0,0 +1,54 @@
++# SPDX-License-Identifier: Apache-2.0
++# Modified for the Qwen4 XPU runtime.
++"""XPU port of the v0.33 grouped convolution with reference BF16 rounding."""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _grouped_conv(
++    hidden, delta, base, output,
++    hidden_stride, delta_row_stride, delta_tap_stride, base_stride,
++    channels: tl.constexpr, group_size: tl.constexpr, block_size: tl.constexpr,
++    taps: tl.constexpr, tile: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * tile + tl.arange(0, tile)
++    mask = col < channels
++    group = col // group_size
++    value = tl.full((tile,), 0, tl.float32)
++
++    for tap in tl.static_range(taps):
++        weight = tl.load(base + tap * base_stride + col, mask, 0).to(tl.float32)
++        adjustment = tl.load(
++            delta + row * delta_row_stride + tap * delta_tap_stride + group,
++            mask, 0,
++        ).to(tl.float32)
++        coefficient = (weight + adjustment).to(tl.bfloat16).to(tl.float32)
++        previous = tl.load(
++            hidden + (row - tap) * hidden_stride + col, mask & (row >= tap), 0,
++        ).to(tl.float32)
++        product = (coefficient * previous).to(tl.bfloat16).to(tl.float32)
++        if tap == 0:
++            value = product
++        else:
++            # Reference multiplies the rounded product by the block mask.
++            product *= tl.where(row % block_size >= tap, 1.0, 0.0)
++            value = (value + product).to(tl.bfloat16).to(tl.float32)
++
++    tl.store(output + row * channels + col, value, mask)
++
++
++def grouped_conv(hidden, delta, base, block_size, group_size, taps):
++    output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
++    rows, channels = hidden.shape
++    if rows:
++        tile = 512
++        _grouped_conv[(rows, triton.cdiv(channels, tile))](
++            hidden, delta, base, output, hidden.stride(0), delta.stride(0),
++            delta.stride(1), base.stride(0), channels, group_size, block_size,
++            taps, tile, enable_fp_fusion=False,
++        )
++    return output
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+index ed1e08a860f7acff07faa3d1027180255f087607..ee5643654592bd9e81855ed6c2524ee44c71843c 100644
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ import io
+ from collections.abc import Iterable
+@@ -189,6 +190,28 @@ def _resolve_layer_attention(
+     return sliding_window, _dflash_layer_causal(config, layer_idx)
+ 
+ 
++
++_DFLASH2_SHARD_FC = __import__("os").getenv("QWEN4_XPU_DFLASH2_SHARD_FC", "1") == "1"
++
++
++def _draft_fc_shard(fc, hidden_states):
++    """Rank-local output rows of the replicated drafter fc for small batches."""
++    if not (_DFLASH2_SHARD_FC and hidden_states.is_xpu and hidden_states.dim() == 2
++            and 0 < hidden_states.shape[0] <= 32 and hidden_states.is_contiguous()):
++        return None
++    from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
++    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++
++    tp = get_tensor_model_parallel_world_size()
++    w = fc.weight
++    if (tp not in (2, 4) or type(fc.quant_method) is not UnquantizedLinearMethod
++            or fc.bias is not None or w.dim() != 2 or w.shape[0] % tp
++            or w.dtype != hidden_states.dtype):
++        return None
++    n = w.shape[0] // tp
++    r = get_tensor_model_parallel_rank()
++    return w[r * n:(r + 1) * n]
++
+ class DFlashQwen3Attention(nn.Module):
+     """Attention for DFlash speculative decoding.
+ 
+@@ -997,7 +1020,18 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+                 "do not exist in the target model (incompatible draft/target pair)."
+             )
+         # The target may keep its residual stream in FP32 (e.g. Muse Spark).
+-        result = self.model.fc(hidden_states.to(self.model.fc.params_dtype))
++        hidden_states = hidden_states.to(self.model.fc.params_dtype)
++        shard = _draft_fc_shard(self.model.fc, hidden_states)
++        if shard is not None:
++            # each rank projects its slice of the replicated fc output
++            # channels; the full K reduction stays on one rank per channel.
++            from vllm.distributed import tensor_model_parallel_all_gather
++
++            result = tensor_model_parallel_all_gather(
++                torch.nn.functional.linear(hidden_states, shard), dim=-1
++            )
++        else:
++            result = self.model.fc(hidden_states)
+         if needs_squeeze:
+             result = result.squeeze(0)
+         return result
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+index 28a445fed04bbe869df69e8044669f8a1e862ad7..183fa24fe7d86bef40f96370d4cdb7fead44b33c 100644
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -1,7 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
++import os
+ import torch
++
++_DFLASH2_FUSED = os.getenv("QWEN4_XPU_DFLASH2_FUSED","1") == "1"
+ import torch.nn.functional as F
+ from torch import nn
+ 
+@@ -151,6 +155,15 @@ def _grouped_conv(
+     group_size: int,
+     taps: int,
+ ) -> torch.Tensor:
++    if (
++        _DFLASH2_FUSED
++        and hidden_states.is_xpu
++        and hidden_states.dtype == torch.bfloat16
++        and taps == 2
++    ):
++        from .dflash2_xpu_conv import grouped_conv
++
++        return grouped_conv(hidden_states,delta,base,block_size,group_size,taps)
+     if hidden_states.is_cuda:
+         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
+ 
+diff --git a/vllm/v1/sample/ops/xpu_exact_topk.py b/vllm/v1/sample/ops/xpu_exact_topk.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..aec2ed1bf6a036e59dde95aa91e1a650658c37ed
+--- /dev/null
++++ b/vllm/v1/sample/ops/xpu_exact_topk.py
+@@ -0,0 +1,322 @@
++"""Exact top-k(+top-p) filter for small k without a full-vocabulary sort.
++
++Reproduces the deployed stock filter (apply_top_k_top_p_pytorch: ascending sort, keep
++values >= the k-th largest, native softmax + cumsum over the sorted row, mask the
++cumulative-probability prefix) bit-for-bit, for every input row.
++
++Ordering key: the IEEE bits mapped to a signed-monotone int32, the stock XPU radix-sort
++order (-NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN), ties by vocabulary index.
++The kept set follows the reference's float comparison (values not below the k-th
++value, so -0.0 is kept with a +0.0 k-th value, and NaNs are never masked by top-k).
++
++* Fast path: T = k-th largest per-block maximum is a lower bound on the row's k-th
++  largest key; every element with key >= T (except -inf) becomes a candidate (capacity
++  CAP); the k-th largest key and the kept set are ranked by unique (key, index) pairs.
++* Exact fallback, in the same kernel, for rows whose candidate set exceeds CAP:
++  the k-th largest key is found by a 32-step binary search over the whole row. If the
++  kept set fits in CAP it is re-collected in index order and ranked as above; otherwise
++  (more than CAP - k + 1 values tied at the k-th key) the tied block is laid out in
++  index order followed by the (< k) larger values ranked by (key, index).
++* The kept set is written in ascending order at the tail of a full-width -inf row: the
++  tensor the reference holds after its sort and top-k mask, so the *native* softmax and
++  cumsum produce identical probabilities. Rows with fewer than k finite values keep
++  everything, as in the reference.
++Offered for 1 <= k <= MAX_K only.
++"""
++import torch, triton, triton.language as tl
++
++KEY_MIN = -2147483647 - 1
++KEY_MAX = 2147483647
++
++
++@triton.jit
++def _key32(x):
++    # The stock XPU sort orders by this signed-monotone bit key (radix order):
++    # -NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN, ties by index.
++    s = x.to(tl.int32, bitcast=True)
++    return tl.where(s >= 0, s, s ^ 0x7FFFFFFF)
++
++
++@triton.jit
++def _keep_key(kth):
++    # The reference keeps values that do not compare below the k-th value
++    # (float semantics): with a +0.0 k-th value, -0.0 (key -1) is kept too.
++    return tl.where(kth == 0, -1, kth)
++
++
++@triton.jit
++def _block_max(x_ptr, stride_x, bmax_ptr, V, NBP: tl.constexpr, BS: tl.constexpr):
++    r = tl.program_id(0); b = tl.program_id(1)
++    offs = b * BS + tl.arange(0, BS)
++    m = offs < V
++    x = tl.load(x_ptr + r.to(tl.int64) * stride_x + offs, mask=m, other=float("-inf"))
++    kk = tl.where(m, _key32(x), -2147483647 - 1)
++    tl.store(bmax_ptr + r * NBP + b, tl.max(kk, axis=0))
++
++
++@triton.jit
++def _row_thresh(bmax_ptr, k_ptr, t_ptr, NB, NBP: tl.constexpr):
++    r = tl.program_id(0)
++    i = tl.arange(0, NBP)
++    v = tl.load(bmax_ptr + r * NBP + i, mask=i < NB, other=-2147483647 - 1)
++    k = tl.load(k_ptr + r).to(tl.int32)
++    vi = v[:, None]; vj = v[None, :]
++    ii = i[:, None]; jj = i[None, :]
++    rank = tl.sum(((vj > vi) | ((vj == vi) & (jj < ii))).to(tl.int32), axis=1)
++    t = tl.max(tl.where(rank == k - 1, v, -2147483647 - 1), axis=0)
++    tl.store(t_ptr + r, _keep_key(t))
++
++
++@triton.jit
++def _collect(x_ptr, stride_x, t_ptr, cnt_ptr, nan_ptr, cand_ptr, V, CAP: tl.constexpr, BS: tl.constexpr):
++    r = tl.program_id(0); b = tl.program_id(1)
++    offs = b * BS + tl.arange(0, BS)
++    m = offs < V
++    x = tl.load(x_ptr + r.to(tl.int64) * stride_x + offs, mask=m, other=float("-inf"))
++    kk = _key32(x)
++    t = tl.load(t_ptr + r)
++    # -inf entries never need a slot: the reference keeps them as -inf with zero
++    # probability, and the tail layout reproduces its finite suffix exactly.
++    sel = m & (kk >= t) & (x != float("-inf"))
++    tl.atomic_add(nan_ptr + r, tl.sum((m & (x != x)).to(tl.int32), axis=0))
++    nsel = tl.sum(sel.to(tl.int32), axis=0)
++    if nsel > 0:
++        base = tl.atomic_add(cnt_ptr + r, nsel)
++        local = tl.cumsum(sel.to(tl.int32), axis=0) - 1
++        slot = base + local
++        tl.store(cand_ptr + r * 2 * CAP + slot, kk, mask=sel & (slot < CAP))
++        tl.store(cand_ptr + r * 2 * CAP + CAP + slot, offs, mask=sel & (slot < CAP))
++
++
++@triton.jit
++def _count_ge(xrow, V, t, BS: tl.constexpr):
++    c = tl.zeros((), tl.int32)
++    for b0 in range(0, V, BS):
++        offs = b0 + tl.arange(0, BS)
++        m = offs < V
++        x = tl.load(xrow + offs, mask=m, other=float("-inf"))
++        c += tl.sum((m & (x != float("-inf")) & (_key32(x) >= t)).to(tl.int32), axis=0)
++    return c
++
++
++@triton.jit
++def _select(cand_ptr, cnt_ptr, k_ptr, x_ptr, stride_x, s_ptr, stride_s, tail_ptr, kth_ptr, n_ptr,
++            V, R_STRIDE, CAP: tl.constexpr, WRITE_S: tl.constexpr, B: tl.constexpr,
++            BS: tl.constexpr):
++    # Candidates are (key, index) int32 pairs; order is (key, index), unique.
++    r = tl.program_id(0)
++    xrow = x_ptr + r.to(tl.int64) * stride_x
++    srow = s_ptr + r.to(tl.int64) * stride_s
++    trow = tail_ptr + r.to(tl.int64) * V
++    raw = tl.load(cnt_ptr + r)
++    nan = tl.load(cnt_ptr + r + R_STRIDE)
++    k = tl.load(k_ptr + r).to(tl.int32)
++    vb = cand_ptr + r * 2 * CAP
++    ib = vb + CAP
++    LO: tl.constexpr = -2147483647 - 1
++    kth = tl.full((), LO, tl.int32)
++    n = tl.zeros((), tl.int32)
++    cnt = raw
++    if raw > CAP:
++        # Exact k-th largest key over the whole row: max t with count(key >= t) >= k.
++        lo = tl.full((), LO, tl.int64)
++        hi = tl.full((), 2147483647, tl.int64)
++        for _ in range(32):
++            mid = (lo + hi + 1) >> 1
++            c = _count_ge(xrow, V, mid.to(tl.int32), BS)
++            go_up = c >= k
++            lo = tl.where(go_up, mid, lo)
++            hi = tl.where(go_up, hi, mid - 1)
++        kth = lo.to(tl.int32)
++        n = _count_ge(xrow, V, _keep_key(kth), BS)
++        if n <= CAP:
++            # Re-collect the exact kept set in index order.
++            pos = tl.zeros((), tl.int32)
++            for b0 in range(0, V, BS):
++                offs = b0 + tl.arange(0, BS)
++                m = offs < V
++                x = tl.load(xrow + offs, mask=m, other=float("-inf"))
++                kk = _key32(x)
++                sel = m & (x != float("-inf")) & (kk >= _keep_key(kth))
++                slot = pos + tl.cumsum(sel.to(tl.int32), axis=0) - 1
++                tl.store(vb + slot, kk, mask=sel)
++                tl.store(ib + slot, offs, mask=sel)
++                pos += tl.sum(sel.to(tl.int32), axis=0)
++            cnt = n
++    if cnt <= CAP:
++        if raw <= CAP:
++            for i0 in range(0, cnt, B):
++                ii = i0 + tl.arange(0, B)
++                mi = ii < cnt
++                vi = tl.load(vb + ii, mask=mi, other=LO)
++                xi = tl.load(ib + ii, mask=mi, other=-1)
++                rank = tl.zeros((B,), tl.int32)
++                for j0 in range(0, cnt, B):
++                    jj = j0 + tl.arange(0, B)
++                    mj = jj < cnt
++                    vj = tl.load(vb + jj, mask=mj, other=LO)
++                    xj = tl.load(ib + jj, mask=mj, other=-1)
++                    gt = (vj[None, :] > vi[:, None]) | ((vj[None, :] == vi[:, None]) & (xj[None, :] > xi[:, None]))
++                    rank += tl.sum((gt & mj[None, :]).to(tl.int32), axis=1)
++                kth = tl.maximum(kth, tl.max(tl.where(mi & (rank == k - 1), vi, LO), axis=0))
++            n = tl.zeros((), tl.int32)
++            for i0 in range(0, cnt, B):
++                ii = i0 + tl.arange(0, B)
++                vi = tl.load(vb + ii, mask=ii < cnt, other=LO)
++                n += tl.sum(((ii < cnt) & (vi >= _keep_key(kth))).to(tl.int32), axis=0)
++        if WRITE_S:
++            for i0 in range(0, cnt, B):
++                ii = i0 + tl.arange(0, B)
++                mi = ii < cnt
++                vi = tl.load(vb + ii, mask=mi, other=LO)
++                xi = tl.load(ib + ii, mask=mi, other=0)
++                kept = mi & (vi >= _keep_key(kth))
++                asc = tl.zeros((B,), tl.int32)
++                for j0 in range(0, cnt, B):
++                    jj = j0 + tl.arange(0, B)
++                    mj = jj < cnt
++                    vj = tl.load(vb + jj, mask=mj, other=LO)
++                    xj = tl.load(ib + jj, mask=mj, other=0)
++                    lt = (vj[None, :] < vi[:, None]) | ((vj[None, :] == vi[:, None]) & (xj[None, :] < xi[:, None]))
++                    asc += tl.sum((lt & (mj & (vj >= _keep_key(kth)))[None, :]).to(tl.int32), axis=1)
++                vals = tl.load(xrow + xi, mask=kept, other=0.0)
++                tl.store(srow + (V - n + asc), vals, mask=kept)
++                tl.store(trow + (V - n + asc), xi, mask=kept)
++    else:
++        if WRITE_S:
++            # Massive tie at the k-th key: tied block in index order, then the (< k)
++            # larger values ranked by (key, index).
++            g = tl.zeros((), tl.int32)
++            pos = tl.zeros((), tl.int32)
++            lowk = _keep_key(kth)
++            for b0 in range(0, V, BS):
++                offs = b0 + tl.arange(0, BS)
++                m = offs < V
++                x = tl.load(xrow + offs, mask=m, other=float("-inf"))
++                kk = _key32(x)
++                fin = m & (x != float("-inf"))
++                big = fin & (kk > kth)
++                gslot = g + tl.cumsum(big.to(tl.int32), axis=0) - 1
++                tl.store(vb + gslot, kk, mask=big)
++                tl.store(ib + gslot, offs, mask=big)
++                g += tl.sum(big.to(tl.int32), axis=0)
++            for kv in range(0, 2):
++                key = tl.where(kv == 0, lowk, kth)
++                if (kv == 0) | (lowk != kth):
++                    for b0 in range(0, V, BS):
++                        offs = b0 + tl.arange(0, BS)
++                        m = offs < V
++                        x = tl.load(xrow + offs, mask=m, other=float("-inf"))
++                        tie = m & (x != float("-inf")) & (_key32(x) == key)
++                        tslot = V - n + pos + tl.cumsum(tie.to(tl.int32), axis=0) - 1
++                        tl.store(srow + tslot, x, mask=tie)
++                        tl.store(trow + tslot, offs, mask=tie)
++                        pos += tl.sum(tie.to(tl.int32), axis=0)
++            ii = tl.arange(0, B)
++            mi = ii < g
++            vi = tl.load(vb + ii, mask=mi, other=LO)
++            xi = tl.load(ib + ii, mask=mi, other=0)
++            lt = (vi[None, :] < vi[:, None]) | ((vi[None, :] == vi[:, None]) & (xi[None, :] < xi[:, None]))
++            asc = tl.sum((lt & mi[None, :]).to(tl.int32), axis=1)
++            vals = tl.load(xrow + xi, mask=mi, other=0.0)
++            tl.store(srow + (V - g + asc), vals, mask=mi)
++            tl.store(trow + (V - g + asc), xi, mask=mi)
++    if WRITE_S:
++        if (nan > 0) & (n < V):
++            # Any NaN in the reference's kept sorted row makes its softmax (and so
++            # its cumsum) NaN everywhere, which disables the top-p mask.
++            tl.store(srow, float("nan"))
++    kthf = tl.where(kth >= 0, kth, kth ^ 0x7FFFFFFF).to(tl.float32, bitcast=True)
++    tl.store(kth_ptr + r, kthf)
++    tl.store(n_ptr + r, n)
++
++
++@triton.jit
++def _mask_topk(x_ptr, stride_x, kth_ptr, V, BS: tl.constexpr):
++    r = tl.program_id(0); b = tl.program_id(1)
++    offs = b * BS + tl.arange(0, BS)
++    m = offs < V
++    p = x_ptr + r.to(tl.int64) * stride_x + offs
++    x = tl.load(p, mask=m, other=0.0)
++    kth = tl.load(kth_ptr + r)
++    tl.store(p, tl.where(x < kth, float("-inf"), x), mask=m)
++
++
++@triton.jit
++def _apply_top_p(x_ptr, stride_x, cs_ptr, stride_cs, p_ptr, tail_ptr, n_ptr, V, CAP: tl.constexpr):
++    r = tl.program_id(0)
++    n = tl.load(n_ptr + r)
++    thr = 1 - tl.load(p_ptr + r)
++    for base in range(0, n, CAP):
++        j = base + tl.arange(0, CAP)
++        valid = j < n
++        col = V - n + j
++        cs = tl.load(cs_ptr + r.to(tl.int64) * stride_cs + col, mask=valid, other=1.0)
++        masked = valid & (cs <= thr) & (col != V - 1)
++        idx = tl.load(tail_ptr + r.to(tl.int64) * V + col, mask=masked, other=0)
++        tl.store(x_ptr + r.to(tl.int64) * stride_x + idx, float("-inf"), mask=masked)
++
++
++@triton.jit
++def _compact_nucleus(X, S, IDS, N, P, NAN, V: tl.constexpr, B: tl.constexpr):
++    # _select writes the entire ascending tie-inclusive tail at V-n. All
++    # omitted values are -inf and have zero probability in this softmax.
++    row = tl.program_id(0)
++    n = tl.load(N + row)
++    cutoff = 1.0 - tl.load(P + row)
++    if n == 0 or cutoff <= 0. or tl.load(NAN + row) != 0:
++        return
++    x = X + row.to(tl.int64) * V
++    s = S + row.to(tl.int64) * V + V - n
++    ids = IDS + row.to(tl.int64) * V + V - n
++    j = tl.arange(0, B)
++    maximum = tl.load(s + n - 1)
++    # The ordinary small-k case executes one tile. All tied threshold
++    # elements, including a vocabulary-wide tie, participate in the sum.
++    mass = tl.full((), 0, tl.float32)
++    for t in range(tl.cdiv(n, B)):
++        col = t * B + j
++        value = tl.load(s + col, col < n, -float("inf"))
++        mass += tl.sum(tl.exp(value - maximum), 0)
++    prior = tl.full((), 0, tl.float64)
++    for t in range(tl.cdiv(n, B)):
++        col = t * B + j
++        value = tl.load(s + col, col < n, -float("inf"))
++        prob = tl.exp(value - maximum) / mass
++        prefix = (prior + tl.cumsum(prob.to(tl.float64), 0)).to(tl.float32)
++        remove = (col < n-1) & (prefix <= cutoff)
++        idx = tl.load(ids + col, remove, 0)
++        tl.store(x + idx, -float("inf"), remove)
++        prior += tl.sum(prob.to(tl.float64), 0)
++
++
++BS, CAP = 2048, 1024
++MAX_K = 64
++
++
++def fast_top_k_top_p(logits, k, p):
++    """In place on fp32 contiguous logits [R,V]; k int [R] (1..MAX_K); p fp32 [R] or None;"""
++    R, V = logits.shape
++    dev = logits.device
++    NB = triton.cdiv(V, BS); NBP = triton.next_power_of_2(NB)
++    bmax = torch.empty(R, NBP, dtype=torch.int32, device=dev)
++    _block_max[(R, NB)](logits, logits.stride(0), bmax, V, NBP, BS, num_warps=8)
++    t = torch.empty(R, dtype=torch.int32, device=dev)
++    _row_thresh[(R,)](bmax, k, t, NB, NBP, num_warps=4)
++    cnt = torch.zeros(2, R, dtype=torch.int32, device=dev)   # [candidates, NaNs]
++    cand = torch.empty(R, 2 * CAP, dtype=torch.int32, device=dev)
++    _collect[(R, NB)](logits, logits.stride(0), t, cnt[0], cnt[1], cand, V, CAP, BS, num_warps=8)
++    kth = torch.empty(R, dtype=torch.float32, device=dev)
++    n = torch.empty(R, dtype=torch.int32, device=dev)
++    tail = torch.empty(R, V, dtype=torch.int32, device=dev)
++    if p is not None:
++        s = torch.empty((R, V), dtype=torch.float32, device=dev)
++        _select[(R,)](cand, cnt, k, logits, logits.stride(0), s, s.stride(0), tail, kth, n,
++                      V, R, CAP, True, 64, BS, num_warps=4)
++        _mask_topk[(R, NB)](logits, logits.stride(0), kth, V, BS, num_warps=8)
++        _compact_nucleus[(R,)](logits, s, tail, n, p, cnt[1], V, 128, num_warps=4)
++    else:
++        _select[(R,)](cand, cnt, k, logits, logits.stride(0), logits, 0, tail, kth, n,
++                      V, R, CAP, False, 64, BS, num_warps=4)
++        _mask_topk[(R, NB)](logits, logits.stride(0), kth, V, BS, num_warps=8)
++    return logits
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index b232ccc93ba7c5686e901add4d5941b1be326a3c..247c156e8ad7c39f9972433f72d978fdab68cda3 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NOTE: Coding style guide for this file:
+@@ -208,6 +209,11 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ 
+ logger = init_logger(__name__)
+ 
++# Request-sharded sampling geometry cap.
++_VERIFY_ROW_SAMPLER = os.getenv("QWEN4_XPU_VERIFY_ROW_SAMPLER", "1") == "1"
++_VERIFY_ROW_FILTER = os.getenv("QWEN4_XPU_VERIFY_ROW_FILTER", "1") == "1"
++_SAMPLER_SHARD_MAX_REQS = int(os.environ.get("QWEN4_XPU_SAMPLER_SHARD_MAX_REQS", "4"))
++
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+@@ -1741,15 +1747,89 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+         return block_tables, slot_mappings
+ 
++    _verify_position_graph = True
++
++    def _use_sharded_sampler(
++        self, input_batch: InputBatch, grammar_output: GrammarOutput | None
++    ) -> bool:
++        if self.batch_sharder is None:
++            return False
++        is_qwen4_xpu = (
++            current_platform.is_xpu()
++            and self.model_config.hf_text_config.model_type == "qwen4_exp_text"
++        )
++        if not is_qwen4_xpu:
++            return True
++        assert self.sampler is not None
++        spec = self.speculative_config
++        if spec is None:
++            return False
++        # Preserve the replicated path for prefills and mixed verifies. Also
++        # keep the same batch-wide filter decisions on each sampling rank.
++        # uniform pure-verify batches whose requests split evenly over
++        # the TP ranks (TP2: 2 or 4 requests; TP4: 4). Requests are owned by
++        # batch position (req_idx % tp). Uneven splits (a rank owning fewer or
++        # no requests) were exact but 4-6 ms slower per step and stay replicated.
++        if (
++            self.batch_sharder.tp_size not in (2, 4)
++            or not 2 <= input_batch.num_reqs <= _SAMPLER_SHARD_MAX_REQS
++            or input_batch.num_draft_tokens
++            != input_batch.num_reqs * self.num_speculative_steps
++            or grammar_output is not None
++            or spec.rejection_sample_method != "standard"
++            or spec.enable_adaptive_verification
++            or self.vllm_config.watermark_config is not None
++        ):
++            return False
++        states = self.sampler.sampling_states
++        slots = input_batch.idx_mapping_np
++        use_k = states.top_k.np[slots] != self.vocab_size
++        use_p = states.top_p.np[slots] != 1.0
++        return bool(
++            np.all(use_k == use_k[0]) and np.all(use_p == use_p[0]) and (use_k[0] or use_p[0])
++        )
++
+     def sample(
+         self,
+         hidden_states: torch.Tensor,
+         input_batch: InputBatch,
+         grammar_output: GrammarOutput | None,
+     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
++        if (self._verify_position_graph and current_platform.is_xpu()
++                and self.model_config.hf_text_config.model_type in ("qwen4_exp_text","qwen4_moe_text")):
++            from .sample import verify_position_graph
++            if verify_position_graph.eligible(self,input_batch,grammar_output):
++                return verify_position_graph.run(self,hidden_states,input_batch)
++        if (
++            _VERIFY_ROW_SAMPLER
++            and current_platform.is_xpu()
++            and self.model_config.hf_text_config.model_type == "qwen4_exp_text"
++            and input_batch.num_reqs == 1
++            and input_batch.num_draft_tokens == 7
++            and input_batch.logits_indices.numel() == 8
++            and self.batch_sharder is not None
++            and self.batch_sharder.tp_size in (2, 4)
++            and self.sampler is not None
++            and self.speculative_config.rejection_sample_method == "standard"
++            and not self.speculative_config.enable_adaptive_verification
++            and grammar_output is None
++            and self.vllm_config.watermark_config is None
++            and self.masked_token_ids is None
++            and self.speculator.draft_logits is not None
++            and self.speculator.draft_logits.row_mapping is None
++            and not self.sampler.compute_nans
++            and not self.sampler.return_sampling_mask
++            and self.sampler.trace_replay_state is None
++            and not self.sampler.has_logits_processors[input_batch.idx_mapping_np[0]]
++            and self.sampler.get_logprobs_dims(input_batch.idx_mapping_np) is None
++        ):
++            from .sample.verify_row_sampler import run
++
++            return run(self,hidden_states,input_batch)
+         shard_metadata = None
+         global_input_batch = input_batch
+-        if self.batch_sharder is not None:
++        if self._use_sharded_sampler(input_batch, grammar_output):
++            assert self.batch_sharder is not None
+             # Shard the inputs along the batch dimension to sample in parallel
+             # across TP ranks.
+             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
+@@ -1770,6 +1850,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
++        if self.sampler is not None:
++            # the exact small-k filter relies on unmasked vocabularies.
++            self.sampler.sampling_states.exact_topk_ok = (
++                grammar_output is None and self.masked_token_ids is None
++            )
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+ 
+@@ -1797,12 +1882,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # Rejection sampling for spec decoding.
+             assert self.rejection_sampler is not None
+             assert self.speculator is not None
+-            sampler_output = self.rejection_sampler(
+-                logits,
+-                input_batch,
+-                # Draft logits are needed for probabilistic rejection sampling.
+-                self.speculator.draft_logits,
++            states = self.sampler.sampling_states
++            states.verify_row_filter = (
++                _VERIFY_ROW_FILTER
++                and self.batch_sharder is not None
++                and shard_metadata is None
++                and input_batch.num_reqs == 1
++                and input_batch.num_draft_tokens == 7
++                and logits.shape[0] == 8
++                and self.batch_sharder.tp_size in (2, 4)
+             )
++            try:
++                sampler_output = self.rejection_sampler(
++                    logits, input_batch, self.speculator.draft_logits
++                )
++            finally:
++                states.verify_row_filter = False
+ 
+         if shard_metadata is not None:
+             # Gather the sharded sampler outputs from the TP ranks into a single
+@@ -2191,6 +2286,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.kv_connector.pre_forward(
+                 scheduler_output, input_batch, attn_metadata=attn_metadata
+             )
++            short = self.cudagraph_manager.short_qsa_descriptors.get(batch_desc)
++            if short is not None:
++                bound = input_batch.seq_lens_cpu_upper_bound.numpy().max()
++                bounded = self.cudagraph_manager.bounded_qsa_descriptors[batch_desc]
++                if bound <= 2048 and short in self.cudagraph_manager.graphs:
++                    batch_desc = short
++                elif bound <= bounded.qsa_context_cap and bounded in self.cudagraph_manager.graphs:
++                    batch_desc = bounded
+             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+         else:
+             # For piecewise and eager mode, just call model().
+diff --git a/vllm/v1/worker/gpu/sample/batch_shard.py b/vllm/v1/worker/gpu/sample/batch_shard.py
+index f416d3d873f0259957a807f136097d675f806e1e..efaa89cd6044327dd05229fe7930da49482444a0 100644
+--- a/vllm/v1/worker/gpu/sample/batch_shard.py
++++ b/vllm/v1/worker/gpu/sample/batch_shard.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING
+@@ -403,6 +404,27 @@ def all_to_all_vocab_shards(
+         pynccl_comm.all_to_all_single(
+             recv, logits_shard.contiguous(), recv_splits, send_splits
+         )
++    elif logits_shard.device.type == "xpu" and send_splits == recv_splits:
++        # Use XCCL's fixed-count path for a uniform full verification batch.
++        torch.distributed.all_to_all_single(
++            recv, logits_shard.contiguous(), group=get_tp_group().device_group
++        )
++    elif logits_shard.device.type == "xpu":
++        # XCCL's variable-count exchange is expensive for the small uneven
++        # verification batches. Fill equal peer slots and drop padding on receive.
++        rows = max(send_splits)
++        width = logits_shard.shape[-1]
++        send = logits_shard.new_zeros(tp_size, rows, width)
++        offset = 0
++        for peer, count in enumerate(send_splits):
++            if count:
++                send[peer, :count].copy_(logits_shard[offset : offset + count])
++            offset += count
++        gathered = torch.empty_like(send)
++        torch.distributed.all_to_all_single(
++            gathered, send, group=get_tp_group().device_group
++        )
++        return gathered[:,:num_local_rows].transpose(0,1).reshape(num_local_rows,tp_size*width)
+     else:
+         torch.distributed.all_to_all_single(
+             recv,
+diff --git a/vllm/v1/worker/gpu/sample/sampler.py b/vllm/v1/worker/gpu/sample/sampler.py
+index 853e3ff849574333d3629925116b260ca8f058be..f41a7f98247ad50f09e2d9b53355e5b3f45f6ab5 100644
+--- a/vllm/v1/worker/gpu/sample/sampler.py
++++ b/vllm/v1/worker/gpu/sample/sampler.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ from collections.abc import Sequence
+ 
+@@ -83,6 +84,7 @@ class Sampler:
+             TraceReplayState(req_states) if enable_trace_replay else None
+         )
+         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
++        self.has_logits_processors = np.zeros(max_num_reqs,dtype=bool)
+         # Whether processing may leave -inf in a request's logits (filters,
+         # forcing, logits processors) rather than only scale them.
+         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+@@ -99,9 +101,11 @@ class Sampler:
+     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
+         may_mask = self.sampling_states.masks_logits(req_idx)
+-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
++        has_processors = self.thinking_budget_state.add_request(req_idx,sampling_params)
+         for processor in self.logits_processors:
+-            may_mask |= processor.add_request(req_idx, sampling_params)
++            has_processors |= processor.add_request(req_idx, sampling_params)
++        self.has_logits_processors[req_idx] = has_processors
++        may_mask |= has_processors
+         self.needs_logits_processing[req_idx] = needs_processing or may_mask
+         self.may_mask_logits[req_idx] = may_mask
+ 
+diff --git a/vllm/v1/worker/gpu/sample/states.py b/vllm/v1/worker/gpu/sample/states.py
+index 0027e88669496b1a2c9c7334d5d66b9daf028c96..35ab9279ea3e5f1e33c38cb41d2f69d168692078 100644
+--- a/vllm/v1/worker/gpu/sample/states.py
++++ b/vllm/v1/worker/gpu/sample/states.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ import numpy as np
+ import torch
+ 
+@@ -8,6 +9,10 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+ from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+ from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+ from vllm.v1.worker.gpu.sample.min_p import apply_min_p
++import os as _os
++from vllm.v1.sample.ops import xpu_exact_topk as _xpu_exact_topk
++
++_EXACT_TOPK = _os.environ.get("QWEN4_XPU_EXACT_TOPK", "1") != "0"
+ 
+ NO_LOGPROBS = -1
+ _NP_INT64_MIN = np.iinfo(np.int64).min
+@@ -124,8 +129,30 @@ class SamplingStates:
+         top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
+         if top_k is None and top_p is None:
+             return logits
++        if top_k is not None and self._exact_topk_eligible(logits, idx_mapping_np):
++            if getattr(self,"verify_row_filter",False):
++                from .verify_row_filter import filter_rows
++                return filter_rows(self,logits.contiguous(),top_k,top_p)
++            return self._exact_topk(logits, top_k, top_p)
+         return apply_top_k_top_p(logits, top_k, top_p)
+ 
++    # exact small-k XPU filter. Same kept set and the same native
++    # softmax/cumsum input as apply_top_k_top_p_pytorch, without sorting the
++    # vocabulary. The caller sets `exact_topk_ok` per sampling call (no grammar
++    # bitmask, no masked token IDs).
++    exact_topk_ok: bool = False
++
++    def _exact_topk_eligible(self, logits: torch.Tensor, idx_mapping_np) -> bool:
++        if not (_EXACT_TOPK and self.exact_topk_ok and logits.device.type == "xpu"):
++            return False
++        if logits.dim() != 2 or logits.dtype != torch.float32 or logits.stride(1) != 1:
++            return False
++        k = self.top_k.np[idx_mapping_np]
++        return bool(k.size and k.min() >= 1 and k.max() <= _xpu_exact_topk.MAX_K)
++
++    def _exact_topk(self, logits, top_k, top_p):
++        return _xpu_exact_topk.fast_top_k_top_p(logits.contiguous(), top_k, top_p)
++
+     def masks_logits(self, req_idx: int) -> bool:
+         """Whether min-p, top-k or top-p can set some of this request's logits
+         to -inf."""
+diff --git a/vllm/v1/worker/gpu/sample/verify_position_graph.py b/vllm/v1/worker/gpu/sample/verify_position_graph.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..68bca32d302e824cd8169f15907bf2cfd5fc92f2
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/verify_position_graph.py
+@@ -0,0 +1,291 @@
++"""Fixed-row TP sampling graphs using the native top-k filter and STANDARD verifier."""
++
++from types import SimpleNamespace
++import numpy as np
++import torch
++from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.triton_utils import tl, triton
++from vllm.v1.sample.ops.xpu_exact_topk import fast_top_k_top_p
++from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
++from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
++from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
++from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
++
++
++@triton.jit
++def _stage(D, P, S, SEED, TEMP, K, TOPP, DD, PP, SS, SSEED, STEMP, SK, SP):
++    req = tl.program_id(0)
++    lanes = req * 8 + tl.arange(0, 8)
++    slot = tl.load(S + req)
++    tl.store(DD + lanes, tl.load(D + lanes))
++    tl.store(PP + lanes, tl.load(P + lanes))
++    tl.store(SS + req, slot)
++    tl.store(SSEED + req, tl.load(SEED + slot))
++    tl.store(STEMP + req, tl.load(TEMP + slot))
++    tl.store(SK + req, tl.load(K + slot))
++    tl.store(SP + req, tl.load(TOPP + slot))
++
++
++@triton.jit
++def _map(
++    MAP, D, POS, SEEDS, TEMP, TOPK, TOPP, IDX, FD, FP, FT, FS, K, P, START: tl.constexpr
++):
++    j = tl.program_id(0)
++    row = START + j
++    local = row % 8
++    slot = tl.load(MAP + row // 8)
++    step = tl.minimum(local, 6)
++    idx = slot * 7 + step
++    tl.store(IDX + j, idx)
++    pos = tl.load(POS + row)
++    tl.store(FP + 2 * j, pos)
++    tl.store(FP + 2 * j + 1, pos)
++    tl.store(FD + 2 * j, tl.load(D + row))
++    tl.store(FD + 2 * j + 1, tl.load(D + row + 1, local < 7, -1))
++    temp = tl.load(TEMP + row // 8)
++    # Each synthetic request reads its genuine (slot, step) cache row.
++    if local < 7 or j == 0:
++        tl.store(FT + idx, temp)
++        tl.store(FS + idx, tl.load(SEEDS + row // 8))
++    tl.store(K + j, tl.where(temp == 0, 1, tl.load(TOPK + row // 8)))
++    tl.store(P + j, tl.where(temp == 0, 1.0, tl.load(TOPP + row // 8)))
++
++
++@triton.jit
++def _scale(X, Y, TEMP, IDX, V: tl.constexpr, B: tl.constexpr):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * B + tl.arange(0, B)
++    t = tl.load(TEMP + tl.load(IDX + row))
++    x = tl.load(X + row * V + col, col < V, 0).to(tl.float32)
++    tl.store(Y + row * V + col, tl.where((t == 0.0) | (t == 1.0), x, x / t), col < V)
++
++
++@triton.jit
++def _commit(PACK, OUT, N):
++    req = tl.program_id(0)
++    i = tl.arange(0, 8)
++    v = tl.load(PACK + req * 8 + i)
++    last = tl.min(tl.where(((v & 1) == 0) | (i == 7), i, 8), 0)
++    tl.store(OUT + req * 8 + i, tl.where(i <= last, v >> 1, -1))
++    tl.store(N + req, last + 1)
++
++
++def eligible(r, b, g):
++    sampler = r.sampler
++    s = r.speculative_config
++    if (
++        g is not None
++        or sampler is None
++        or s is None
++        or s.rejection_sample_method != "standard"
++        or s.enable_adaptive_verification
++        or r.batch_sharder is None
++        or r.batch_sharder.tp_size not in (2, 4)
++        or r.masked_token_ids is not None
++        or r.vllm_config.watermark_config is not None
++        or b.num_reqs not in (1, 2, 3, 4)
++        or b.num_draft_tokens != 7 * b.num_reqs
++        or b.logits_indices.numel() != 8 * b.num_reqs
++        or getattr(r.speculator, "top_k", None) != 16
++        or r.speculator.draft_logits is None
++        or r.speculator.draft_logits.row_mapping is not None
++        or sampler.compute_nans
++        or sampler.return_sampling_mask
++        or sampler.trace_replay_state is not None
++    ):
++        return False
++    slots = b.idx_mapping_np
++    st = sampler.sampling_states
++    k = st.top_k.np[slots]
++    return (
++        not np.any(sampler.has_logits_processors[slots])
++        and sampler.get_logprobs_dims(slots) is None
++        and np.all(
++            (st.temperature.np[slots] == 0)
++            | ((k >= 1) & (k <= 64) & (st.min_p.np[slots] == 0))
++        )
++    )
++
++
++class PositionGraph:
++    def __init__(self, r, hidden, dr, pos, slots, greedy, *, warm=False, pool=None):
++        self.hidden = torch.empty_like(hidden)
++        self.draft = torch.empty_like(dr)
++        self.pos = torch.empty_like(pos)
++        self.slots = torch.empty_like(slots)
++        n = slots.numel()
++        self.states = r.sampler.sampling_states
++        self.seed = slots.new_empty(n, dtype=torch.int64)
++        self.temp = slots.new_empty(n, dtype=torch.float32)
++        self.k = slots.new_empty(n, dtype=torch.int32)
++        self.p = slots.new_empty(n, dtype=torch.float32)
++        if warm:
++            self.hidden.copy_(hidden)
++            self.draft.copy_(dr)
++            self.pos.copy_(pos)
++            self.slots.copy_(slots)
++            self.seed.fill_(42)
++            self.temp.fill_(0.0 if greedy else 0.7)
++            self.k.fill_(20)
++            self.p.fill_(0.95)
++        else:
++            self.stage(hidden, dr, pos, slots)
++        n = slots.numel()
++        tp = r.batch_sharder.tp_size
++        width = 8 * n // tp
++        rank = r.batch_sharder.tp_rank
++        cache = r.speculator.draft_logits.values
++        flat = SimpleNamespace(
++            values=cache.view(-1, 1, cache.shape[-1]), row_mapping=None
++        )
++        dev = hidden.device
++        cu = torch.arange(0, 2 * width + 1, 2, device=dev, dtype=torch.int32)
++        steps = torch.arange(2 * width, device=dev, dtype=torch.int32) % 2
++        fs = torch.empty(cache.shape[0] * 7, device=dev, dtype=torch.int64)
++        ft = torch.empty_like(fs, dtype=torch.float32)
++        self.constants = (cu, steps, fs, ft, flat)
++
++        def forward():
++            x = r.model.compute_logits_local(self.hidden)
++            x = all_to_all_vocab_shards(x, [width] * tp, width)[
++                :, : r.vocab_size
++            ].contiguous()
++            idx = cu.new_empty(width)
++            fd = self.draft.new_empty(2 * width)
++            fp = self.pos.new_empty(2 * width)
++            ks = cu.new_empty(width)
++            ps = ft.new_empty(width)
++            _map[(width,)](
++                self.slots,
++                self.draft,
++                self.pos,
++                self.seed,
++                self.temp,
++                self.k,
++                self.p,
++                idx,
++                fd,
++                fp,
++                ft,
++                fs,
++                ks,
++                ps,
++                width * rank,
++                num_warps=1,
++            )
++            if not greedy:
++                y = torch.empty_like(x, dtype=torch.float32)
++                _scale[(width, triton.cdiv(x.shape[1], 1024))](
++                    x, y, ft, idx, x.shape[1], 1024, num_warps=4
++                )
++                x = fast_top_k_top_p(y, ks, ps)
++            tok, count = rejection_sample(
++                x.repeat_interleave(2, 0),
++                flat,
++                fd,
++                cu,
++                fp,
++                idx,
++                idx.repeat_interleave(2),
++                steps,
++                ft,
++                fs,
++                1,
++                use_fp64=r.sampler.use_fp64_gumbel,
++                skip_masked_vocab_blocks=not greedy,
++            )
++            packed = tensor_model_parallel_all_gather(
++                (tok[:, 0] << 1) | (count > 1).to(torch.int64), dim=0
++            )
++            out = tok.new_empty(n, 8)
++            c = count.new_empty(n)
++            _commit[(n,)](packed, out, c, num_warps=1)
++            return out, c
++
++        # The dry run initializes lazy kernels and the XCCL shape. Capture uses
++        # only fixed inputs, rank-local scratch and persistent request-state tables.
++        forward()
++        self.graph = torch.xpu.XPUGraph()
++        with torch.xpu.graph(self.graph, pool=pool):
++            self.out, self.count = forward()
++
++    def stage(self, h, d, p, s):
++        self.hidden.copy_(h)
++        # UvaBackedTensor.copy_to_uva rotates backing buffers on request
++        # admission. Read the current addresses on each call outside capture.
++        st = self.states
++        _stage[(s.numel(),)](
++            d,
++            p,
++            s,
++            st.seeds.gpu,
++            st.temperature.gpu,
++            st.top_k.gpu,
++            st.top_p.gpu,
++            self.draft,
++            self.pos,
++            self.slots,
++            self.seed,
++            self.temp,
++            self.k,
++            self.p,
++            num_warps=1,
++        )
++
++
++@torch.inference_mode()
++def warm(r):
++    if r.batch_sharder is None or r.batch_sharder.tp_size not in (2, 4):
++        return
++    dev = r.device
++    bank = {}
++    pool = torch.xpu.graph_pool_handle()
++    for n in (4, 3, 2, 1):
++        slots = torch.arange(n, dtype=torch.int64, device=dev)
++        pos = torch.arange(8 * n, dtype=torch.int64, device=dev)
++        draft = torch.full((8 * n,), -1, dtype=torch.int32, device=dev)
++        example = (
++            torch.arange(2048, device=dev, dtype=torch.float32).sin().to(torch.bfloat16)
++        )
++        hidden = example.expand(8 * n, -1).contiguous()
++        for greedy in (False, True):
++            bank[(n, greedy)] = PositionGraph(
++                r, hidden, draft, pos, slots, greedy, warm=True, pool=pool
++            )
++    torch.xpu.synchronize()
++    r._verify_position_graphs = bank
++
++
++def run(r, hidden, b):
++    bank = getattr(r, "_verify_position_graphs", None)
++    if bank is None:
++        bank = r._verify_position_graphs = {}
++    dr, pos = gather_draft_sampled(
++        b.input_ids,
++        b.positions,
++        b.logits_indices,
++        b.expanded_idx_mapping,
++        b.expanded_local_pos,
++        r.req_states.prefill_len.gpu,
++    )
++    h = hidden[b.logits_indices]
++    greedy = bool(
++        np.all(r.sampler.sampling_states.temperature.np[b.idx_mapping_np] == 0)
++    )
++    key = (b.num_reqs, greedy)
++    graph = bank.get(key)
++    if graph is None:
++        graph = bank[key] = PositionGraph(r, h, dr, pos, b.idx_mapping, greedy)
++    else:
++        graph.stage(h, dr, pos, b.idx_mapping)
++    graph.graph.replay()
++    out = graph.out.clone()
++    count, rejected = get_num_sampled_and_rejected(
++        graph.count.clone(),
++        b.seq_lens,
++        b.cu_num_logits,
++        b.idx_mapping,
++        r.req_states.prefill_len.gpu,
++    )
++    return SamplerOutput(out, None, None, count, rejected), count, rejected
+diff --git a/vllm/v1/worker/gpu/sample/verify_row_filter.py b/vllm/v1/worker/gpu/sample/verify_row_filter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bef0856e4c9efd6b0af87c97bb40bc3d91dd6b1b
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/verify_row_filter.py
+@@ -0,0 +1,53 @@
++"""Distribute probability filtering over verify positions of one replicated request."""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.distributed.parallel_state import get_tp_group
++
++
++@triton.jit
++def _pack(X, MASK, V: tl.constexpr, WIDTH: tl.constexpr, B: tl.constexpr):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * B + tl.arange(0, B)
++    x = tl.load(X + row * V + col, col < V, -float("inf"))
++    bits = tl.reshape(x != -float("inf"), (B // 8, 8)).to(tl.uint32)
++    byte = tl.sum(bits << tl.arange(0, 8)[None, :], axis=1)
++    i = tl.program_id(1) * (B // 8) + tl.arange(0, B // 8)
++    tl.store(MASK + row * WIDTH + i, byte, i < WIDTH)
++
++
++@triton.jit
++def _apply(X, MASK, V: tl.constexpr, WIDTH: tl.constexpr, B: tl.constexpr):
++    row = tl.program_id(0)
++    col = tl.program_id(1) * B + tl.arange(0, B)
++    bit = tl.load(MASK + row * WIDTH + col // 8, col < V, 0)
++    x = tl.load(X + row * V + col, col < V, 0.0)
++    tl.store(
++        X + row * V + col,
++        tl.where(((bit >> (col % 8)) & 1) != 0, x, -float("inf")),
++        col < V,
++    )
++
++
++def filter_rows(states, logits, k, p):
++    group = get_tp_group()
++    rows, vocab = logits.shape
++    count = rows // group.world_size
++    start = count * group.rank_in_group
++    local = slice(start, start + count)
++    # Every rank starts with the same post-temperature logits. Filtering only
++    # replaces entries by -inf, so one bit communicates the complete change.
++    filtered = states._exact_topk(
++        logits[local], k[local], None if p is None else p[local]
++    )
++    width = triton.cdiv(vocab, 8)
++    packed = torch.empty((count, width), dtype=torch.uint8, device=logits.device)
++    _pack[(count, triton.cdiv(vocab, 2048))](
++        filtered, packed, vocab, width, 2048, num_warps=4
++    )
++    global_mask = tensor_model_parallel_all_gather(packed, dim=0)
++    _apply[(rows, triton.cdiv(vocab, 2048))](
++        logits, global_mask, vocab, width, 2048, num_warps=4
++    )
++    return logits
+diff --git a/vllm/v1/worker/gpu/sample/verify_row_sampler.py b/vllm/v1/worker/gpu/sample/verify_row_sampler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef004362d9311c0284608c4a05fd4698daaac5eb
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/verify_row_sampler.py
+@@ -0,0 +1,130 @@
++"""Distribute one STANDARD verification across ranks without moving proposal ownership."""
++
++from types import SimpleNamespace
++import torch
++from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
++from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
++from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
++from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
++
++
++@triton.jit
++def _metadata(D, P, S, T, FS, FT, FD, FP, SLOT, START: tl.constexpr, N: tl.constexpr):
++    j = tl.arange(0, 2 * N)
++    k = START + j // 2
++    d = tl.load(D + k + j % 2, k + j % 2 < 8, -1)
++    tl.store(FD + j, d)
++    tl.store(FP + j, tl.load(P + k))
++    i = tl.arange(0, 8)
++    tl.store(FS + i, tl.load(S + SLOT))
++    tl.store(FT + i, tl.load(T + SLOT))
++
++
++@triton.jit
++def _commit(P, Y, L):
++    i = tl.arange(0, 8)
++    v = tl.load(P + i)
++    end = tl.min(tl.where(((v & 1) == 0) | (i == 7), i, 8), axis=0)
++    tl.store(Y + i, tl.where(i <= end, v >> 1, -1))
++    tl.store(L, end + 1)
++
++
++def run(runner, hidden, batch):
++    sampler = runner.sampler
++    state = sampler.sampling_states
++    rank = runner.batch_sharder.tp_rank
++    tp = runner.batch_sharder.tp_size
++    width = 8 // tp
++    start = rank * width
++    slot = int(batch.idx_mapping_np[0])
++    dev = hidden.device
++    local = slice(start, start + width)
++    logits = runner.model.compute_logits_local(hidden[batch.logits_indices])
++    logits = all_to_all_vocab_shards(logits, [width] * tp, width)[
++        :, : runner.vocab_size
++    ]
++    draft, pos = gather_draft_sampled(
++        batch.input_ids,
++        batch.positions,
++        batch.logits_indices,
++        batch.expanded_idx_mapping,
++        batch.expanded_local_pos,
++        runner.req_states.prefill_len.gpu,
++    )
++    state.exact_topk_ok = True
++    filtered = sampler.apply_sampling_params(
++        logits,
++        batch.expanded_idx_mapping[local],
++        batch.idx_mapping,
++        batch.idx_mapping_np,
++        pos[local],
++        draft[local],
++        batch.expanded_local_pos[local],
++        batch.seq_lens_cpu_upper_bound.numpy(),
++    )
++    if not hasattr(runner, "_verify_row_meta"):
++        j = torch.arange(start, start + width, device=dev, dtype=torch.int32).clamp_max(
++            6
++        )
++        runner._verify_row_meta = (
++            torch.arange(0, 2 * width + 1, 2, device=dev, dtype=torch.int32),
++            j,
++            j.repeat_interleave(2),
++            torch.arange(2 * width, device=dev, dtype=torch.int32) % 2,
++        )
++    cu, j, expanded, step = runner._verify_row_meta
++    fd = draft.new_empty(2 * width)
++    fp = pos.new_empty(2 * width)
++    temps = torch.empty(8, device=dev, dtype=torch.float32)
++    seeds = torch.empty(8, device=dev, dtype=torch.int64)
++    _metadata[(1,)](
++        draft,
++        pos,
++        state.seeds.gpu,
++        state.temperature.gpu,
++        seeds,
++        temps,
++        fd,
++        fp,
++        slot,
++        start,
++        width,
++        num_warps=1,
++    )
++    # Each first row is a real test at its original seed and position. A
++    # synthetic second row satisfies the stock verifier's bonus-row interface.
++    # Its draw is discarded. The real bonus position uses a -1 placeholder.
++    cache = runner.speculator.draft_logits.values[slot]
++    view = SimpleNamespace(values=cache.unsqueeze(1), row_mapping=None)
++    tokens, count = rejection_sample(
++        filtered.repeat_interleave(2, dim=0),
++        view,
++        fd,
++        cu,
++        fp,
++        j,
++        expanded,
++        step,
++        temps,
++        seeds,
++        1,
++        use_fp64=sampler.use_fp64_gumbel,
++        skip_masked_vocab_blocks=bool(sampler.may_mask_logits[slot]),
++    )
++    packed = (tokens[:, 0].to(torch.int64) << 1) | (count > 1).to(torch.int64)
++    result = tensor_model_parallel_all_gather(packed, dim=0)
++    committed = tokens.new_empty(1, 8)
++    n = count.new_empty(1)
++    _commit[(1,)](result, committed, n, num_warps=1)
++    n, rejected = get_num_sampled_and_rejected(
++        n,
++        batch.seq_lens,
++        batch.cu_num_logits,
++        batch.idx_mapping,
++        runner.req_states.prefill_len.gpu,
++    )
++    output = SamplerOutput(committed, None, None, n, rejected)
++    return output, n, rejected
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+index 470051d5ae40cac99f0da389d158f37dbb420bc1..f46d2c919ca93ca0778b820f406e0137bb01ae9e 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
+ 
+ from typing import Any
+ 
+@@ -205,6 +206,12 @@ class DFlash2Speculator(DFlashSpeculator):
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+ 
++    def supports_batch_sharded_draft_logits(self) -> bool:
++        # The next verification may run on another rank or after a skipped
++        # scheduling step. Keep the exact conditional logits and previous
++        # candidate IDs indexed by the persistent request slot on each rank.
++        return False
++
+     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+         # fp32 so the walk and the rejection that checks it read the same
+         # distribution; -inf because the cache kernel writes only the K
+diff --git a/vllm/v1/worker/qwen4_int4_worker.py b/vllm/v1/worker/qwen4_int4_worker.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40b53f0ac6b25d5f91208c25124a3dd46b908634
+--- /dev/null
++++ b/vllm/v1/worker/qwen4_int4_worker.py
+@@ -0,0 +1,99 @@
++"""Prepare Qwen4 W4A16 weights and speculative verification graphs."""
++
++import os
++from pathlib import Path
++
++import torch
++
++from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
++from vllm.v1.worker.xpu_worker import XPUWorker
++
++
++class Qwen4Int4Worker(XPUWorker):
++    def load_model(self, *, load_dummy_weights=False):
++        super().load_model(load_dummy_weights=load_dummy_weights)
++        if load_dummy_weights:
++            return
++
++        model = self.model_runner.model
++        if os.getenv("QWEN4_XPU_W4A16_FUSED_MLP", "1") == "1":
++            from vllm.models.qwen4_exp.xpu.model import Qwen4ExpSparseMoeBlock
++
++            with torch.no_grad():
++                for block in model.modules():
++                    if isinstance(block, Qwen4ExpSparseMoeBlock):
++                        block.pack_shared_weights()
++
++        import vllm_xpu_kernels
++
++        kernel_dir = Path(vllm_xpu_kernels.__file__).parent
++        torch.ops.load_library(str(kernel_dir / "libqwen4_packed_gdn.so"))
++        torch.ops.load_library(str(kernel_dir / "libqwen4_gdn_recurrence.so"))
++        if os.getenv("QWEN4_XPU_GDN_JOIN_PROJECTIONS", "1") != "1":
++            return
++
++        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
++            QwenGatedDeltaNetAttention,
++        )
++
++        with torch.no_grad():
++            for layer in model.modules():
++                if (
++                    not isinstance(layer, QwenGatedDeltaNetAttention)
++                    or layer.gqa_interleaved_layout
++                    or layer.gdn_xpu_backend != "sycl"
++                ):
++                    continue
++                qkvz, ba = layer.in_proj_qkvz, layer.in_proj_ba
++                if not (
++                    type(qkvz.quant_method) is UnquantizedLinearMethod
++                    and type(ba.quant_method) is UnquantizedLinearMethod
++                    and qkvz.bias is None
++                    and ba.bias is None
++                    and qkvz.weight.dtype == ba.weight.dtype == torch.bfloat16
++                    and qkvz.weight.shape[1] == ba.weight.shape[1] == 2048
++                    and ba.weight.shape[0] in (16, 32)
++                ):
++                    continue
++                qkvz_rows = qkvz.weight.shape[0]
++                weights = torch.cat((qkvz.weight, ba.weight), dim=0)
++                qkvz.weight.data = weights[:qkvz_rows]
++                ba.weight.data = weights[qkvz_rows:]
++                layer._joined_qkvz_ba_weight = weights
++
++    def compile_or_warm_up_model(self):
++        result = super().compile_or_warm_up_model()
++        from .gpu.sample.verify_position_graph import warm
++
++        warm(self.model_runner)
++
++        experts = []
++        for module in self.model_runner.model.modules():
++            if not isinstance(module, RoutedExperts):
++                continue
++            method = module.quant_method
++            impl = method.moe_kernel.fused_experts.fused_moe_impl
++            if (
++                method.group_size != 32
++                or not impl.is_int4
++                or not impl._uses_xe2
++                or impl._use_ref
++                or module.w13_weight.dtype != torch.int8
++                or module.w2_weight.dtype != torch.int8
++            ):
++                raise RuntimeError(
++                    "Expected Xe2 native W4A16 at every routed target layer"
++                )
++            experts.append(
++                (
++                    module.w13_weight.shape,
++                    module.w2_weight.shape,
++                    module.w13_weight_scale.shape,
++                    module.w2_weight_scale.shape,
++                )
++            )
++        if len(experts) != 40 or any(shape != experts[0] for shape in experts):
++            raise RuntimeError(f"Unexpected Avesed routed expert inventory: {len(experts)}")
++
++        return result

@@ -1,0 +1,9 @@
+csrc/qwen4/gdn/spec/causal_conv1d_spec.cpp	vllm_xpu_kernels/libqwen4_spec_gdn.so
+csrc/qwen4/gdn/packed/causal_conv1d_spec.cpp	vllm_xpu_kernels/libqwen4_packed_gdn.so
+csrc/qwen4/gdn/recurrence/recurrent.cpp	vllm_xpu_kernels/libqwen4_gdn_recurrence.so
+csrc/qwen4/moe/grouped/grouped_w4a16.cpp	vllm_xpu_kernels/libqwen4_w4a16_grouped.so
+csrc/qwen4/moe/prefill/grouped_w4a16.cpp	vllm_xpu_kernels/libqwen4_w4a16_prefill.so
+csrc/qwen4/moe/routed/routed_w4a16.cpp	vllm_xpu_kernels/libqwen4_w4a16_routed.so
+csrc/qwen4/moe/routed_split/gate.cpp	vllm_xpu_kernels/libqwen4_w4a16_gate.so
+csrc/qwen4/moe/routed_split/medium.cpp	vllm_xpu_kernels/libqwen4_w4a16_routed_medium.so
+csrc/qwen4/hyperconnection/hc.cpp	vllm/models/qwen4_exp/xpu/ops/libqwen4_hyperconnection.so

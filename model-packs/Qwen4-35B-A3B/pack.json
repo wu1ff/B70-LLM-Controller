@@ -1,0 +1,373 @@
+{
+  "schema_version": 1,
+  "min_controller_version": "1.0.2",
+  "id": "qwen4-35b-a3b-b70",
+  "name": "Qwen4-35B-A3B INT4 DFlash2",
+  "version": "1.0.0",
+  "models": [
+    {
+      "id": "qwen4-35b-a3b-int4",
+      "name": "Qwen4-35B-A3B INT4",
+      "kind": "target",
+      "repo": "Avesed/Qwen4-35B-A3B-INT4-W4A16",
+      "revision": "6f04793c74d66204a46488a1911ae6c595185705",
+      "gated": false,
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 2416
+        },
+        {
+          "path": "LICENSE",
+          "size": 11544
+        },
+        {
+          "path": "README-tokenizer.md",
+          "size": 7431
+        },
+        {
+          "path": "README.md",
+          "size": 3207
+        },
+        {
+          "path": "awq_stats.json",
+          "size": 11185
+        },
+        {
+          "path": "config.json",
+          "size": 4886
+        },
+        {
+          "path": "configuration.json",
+          "size": 29
+        },
+        {
+          "path": "encoding_qwen4.py",
+          "size": 32745
+        },
+        {
+          "path": "generation_config.json",
+          "size": 201
+        },
+        {
+          "path": "model-w4a16-00001.safetensors",
+          "size": 5372419040
+        },
+        {
+          "path": "model-w4a16-00002.safetensors",
+          "size": 5372001672
+        },
+        {
+          "path": "model-w4a16-00003.safetensors",
+          "size": 5372338600
+        },
+        {
+          "path": "model-w4a16-00004.safetensors",
+          "size": 5372002200
+        },
+        {
+          "path": "model-w4a16-00005.safetensors",
+          "size": 4905162856
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 10183712
+        },
+        {
+          "path": "ngram-extra-model-00011-of-00033.safetensors",
+          "size": 1280030008
+        },
+        {
+          "path": "ngram-model-00001-of-00033.safetensors",
+          "size": 1920045114
+        },
+        {
+          "path": "ngram-model-00002-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00003-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00004-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00005-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00006-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00007-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00008-of-00033.safetensors",
+          "size": 1920044992
+        },
+        {
+          "path": "ngram-model-00009-of-00033.safetensors",
+          "size": 1920045000
+        },
+        {
+          "path": "ngram-model-00010-of-00033.safetensors",
+          "size": 1920045000
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 476
+        },
+        {
+          "path": "processing_qwen4.py",
+          "size": 31336
+        },
+        {
+          "path": "processor_config.json",
+          "size": 132
+        },
+        {
+          "path": "qwen4_detector.py",
+          "size": 7781
+        },
+        {
+          "path": "tiktoken.model",
+          "size": 4827458
+        },
+        {
+          "path": "tokenization_qwen4.py",
+          "size": 14766
+        },
+        {
+          "path": "tokenizer-compat/chat_template.jinja",
+          "size": 11897
+        },
+        {
+          "path": "tokenizer-compat/merges.txt",
+          "size": 3600846
+        },
+        {
+          "path": "tokenizer-compat/tokenizer.json",
+          "size": 13305274
+        },
+        {
+          "path": "tokenizer-compat/tokenizer_config.json",
+          "size": 8645
+        },
+        {
+          "path": "tokenizer-compat/vocab.json",
+          "size": 6970804
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 7334
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "size": 471
+        }
+      ],
+      "mount_path": "/checkpoint",
+      "launch": {
+        "docker_args": [],
+        "environment": {},
+        "command_args": []
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b-dflash2-bf16",
+      "name": "Qwen4-35B-A3B DFlash2 BF16 drafter",
+      "kind": "assistant",
+      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+      "gated": false,
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 1519
+        },
+        {
+          "path": "README.md",
+          "size": 3901
+        },
+        {
+          "path": "config.json",
+          "size": 2072
+        },
+        {
+          "path": "model.safetensors",
+          "size": 790326352
+        }
+      ],
+      "mount_path": "/draft",
+      "launch": {
+        "docker_args": [],
+        "environment": {},
+        "command_args": []
+      }
+    }
+  ],
+  "runtimes": [
+    {
+      "id": "qwen4-int4-runtime",
+      "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2",
+      "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db",
+      "digest": "sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db",
+      "persistent_jit_cache": true,
+      "container_port": 8000,
+      "health_path": "/health",
+      "launch": {
+        "docker_args": [
+          "--pull=never",
+          "--init",
+          "--device=/dev/dri:/dev/dri",
+          "--shm-size",
+          "8g",
+          "--ulimit",
+          "memlock=-1:-1",
+          "--entrypoint=",
+          "--mount",
+          "type=bind,source=/dev/dri/by-path,target=/dev/dri/by-path,readonly"
+        ],
+        "environment": {
+          "CCL_SYCL_ALLREDUCE_ARC": "1",
+          "QWEN4_XPU_DFLASH2_FUSED": "1",
+          "QWEN4_XPU_GENERAL_SPARSE_ATTN": "1",
+          "QWEN4_XPU_HC_SPLIT_DOWN": "1",
+          "QWEN4_XPU_NATIVE_HC": "1",
+          "QWEN4_XPU_SHORT_QSA": "1",
+          "QWEN4_XPU_VERIFY_ROW_FILTER": "1",
+          "QWEN4_XPU_VERIFY_ROW_SAMPLER": "1",
+          "QWEN4_XPU_W4A16_FUSED_MLP": "1",
+          "QWEN4_XPU_W4A16_PREFILL": "1",
+          "QWEN4_XPU_W4A16_ROUTED": "1",
+          "ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1",
+          "ZE_FLAT_DEVICE_HIERARCHY": "FLAT"
+        },
+        "command": [
+          "vllm",
+          "serve",
+          "/checkpoint",
+          "--host",
+          "0.0.0.0",
+          "--port",
+          "8000",
+          "--served-model-name",
+          "qwen4-int4",
+          "qwen4-fp8",
+          "--enable-prompt-tokens-details",
+          "--distributed-executor-backend",
+          "mp",
+          "--dtype",
+          "bfloat16",
+          "--kv-cache-dtype",
+          "bfloat16",
+          "--attention-config.indexer_kv_dtype",
+          "bf16",
+          "--safetensors-load-strategy",
+          "lazy",
+          "--engram-config",
+          "{\"cpu_offload\":false,\"disk_offload\":true}",
+          "--tokenizer-mode",
+          "qwen4",
+          "--trust-remote-code",
+          "--reasoning-parser",
+          "qwen4",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "qwen4",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"decode_cudagraph_capture_request_sizes\":[1,2,3,4],\"prefill_cudagraph_capture_token_sizes\":[8,16,32,48,64,96,128,192,256,384,512,576,768,1024,1152,1280,1536,1600,1728,1920,2048],\"use_breakable_cudagraph\":true}",
+          "--enable-prefix-caching",
+          "--no-enable-expert-parallel",
+          "--max-model-len",
+          "1048576",
+          "--max-num-batched-tokens",
+          "2048",
+          "--max-num-seqs",
+          "4",
+          "--seed",
+          "42",
+          "--enable-batch-sharded-sampling",
+          "--worker-cls",
+          "vllm.v1.worker.qwen4_int4_worker.Qwen4Int4Worker"
+        ]
+      }
+    }
+  ],
+  "modes": [
+    {
+      "id": "dflash2",
+      "display_name": "DFlash2 · seven proposals",
+      "assistants": [
+        "qwen4-35b-a3b-dflash2-bf16"
+      ],
+      "launch": {
+        "docker_args": [],
+        "environment": {},
+        "command_args": []
+      }
+    }
+  ],
+  "profiles": [
+    {
+      "id": "int4-dflash2-tp2-1048576",
+      "model_id": "qwen4-35b-a3b-int4",
+      "runtime_id": "qwen4-int4-runtime",
+      "cards": 2,
+      "tensor_parallel": 2,
+      "context": 1048576,
+      "mode": "dflash2",
+      "launch": {
+        "docker_args": [],
+        "environment": {
+          "QWEN4_XPU_MOE_REFERENCE_ORDER": "0",
+          "TRITON_CACHE_DIR": "/cache/triton/tp2",
+          "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "128",
+          "ZE_AFFINITY_MASK": "0,1"
+        },
+        "command_args": [
+          "--tensor-parallel-size",
+          "2",
+          "--gpu-memory-utilization",
+          "0.915",
+          "--limit-mm-per-prompt",
+          "{\"image\":{\"count\":1,\"width\":336,\"height\":336},\"video\":0}",
+          "--speculative-config",
+          "{\"method\":\"dflash\",\"model\":\"/draft\",\"num_speculative_tokens\":7,\"draft_tensor_parallel_size\":2,\"rejection_sample_method\":\"standard\",\"draft_sample_method\":\"probabilistic\",\"kv_cache_dtype\":\"bfloat16\",\"attention_backend\":\"TRITON_ATTN\"}"
+        ]
+      }
+    },
+    {
+      "id": "int4-dflash2-tp4-1048576",
+      "model_id": "qwen4-35b-a3b-int4",
+      "runtime_id": "qwen4-int4-runtime",
+      "cards": 4,
+      "tensor_parallel": 4,
+      "context": 1048576,
+      "mode": "dflash2",
+      "launch": {
+        "docker_args": [],
+        "environment": {
+          "QWEN4_XPU_MOE_REFERENCE_ORDER": "1",
+          "TRITON_CACHE_DIR": "/cache/triton/tp4",
+          "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "256",
+          "ZE_AFFINITY_MASK": "0,1,2,3"
+        },
+        "command_args": [
+          "--tensor-parallel-size",
+          "4",
+          "--gpu-memory-utilization",
+          "0.83",
+          "--limit-mm-per-prompt",
+          "{\"image\":{\"count\":2,\"width\":336,\"height\":336},\"video\":0}",
+          "--speculative-config",
+          "{\"method\":\"dflash\",\"model\":\"/draft\",\"num_speculative_tokens\":7,\"draft_tensor_parallel_size\":4,\"rejection_sample_method\":\"standard\",\"draft_sample_method\":\"probabilistic\",\"kv_cache_dtype\":\"bfloat16\",\"attention_backend\":\"TRITON_ATTN\"}"
+        ]
+      }
+    }
+  ]
+}
