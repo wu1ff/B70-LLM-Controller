@@ -1,0 +1,6 @@
+008-stateless-gdn-prefill-scheduling/stateless-gdn-prefill-scheduling.patch
+009-deterministic-onednn-primitives/deterministic-onednn-primitives.patch
+010-dflash2-convolution-request-isolation/dflash2-convolution-request-isolation.patch
+011-disk-ple-collective-graph-isolation/disk-ple-collective-graph-isolation.patch
+012-standard-invalid-proposal-protection/standard-invalid-proposal-protection.patch
+013-invalid-target-and-prefix-cache-containment/invalid-target-and-prefix-cache-containment.patch

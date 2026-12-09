@@ -1,0 +1,15 @@
+--- a/vllm/model_executor/models/dflash2_xpu_conv.py
++++ b/vllm/model_executor/models/dflash2_xpu_conv.py
+@@ -27,8 +27,11 @@
+             mask, 0,
+         ).to(tl.float32)
+         coefficient = (weight + adjustment).to(tl.bfloat16).to(tl.float32)
++        # Never read across a request's query block: a masked product of a
++        # non-finite neighbour row is NaN, not zero.
+         previous = tl.load(
+-            hidden + (row - tap) * hidden_stride + col, mask & (row >= tap), 0,
++            hidden + (row - tap) * hidden_stride + col,
++            mask & (row >= tap) & (row % block_size >= tap), 0,
+         ).to(tl.float32)
+         product = (coefficient * previous).to(tl.bfloat16).to(tl.float32)
+         if tap == 0:

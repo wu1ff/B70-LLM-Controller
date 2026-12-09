@@ -1,0 +1,16 @@
+ARG RELEASE_BASE=ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10
+FROM ${RELEASE_BASE} AS patched
+WORKDIR /build
+ENV LD_PRELOAD=""
+COPY build/apply-corrective-patches.sh build/
+COPY manifests/corrective-base-files.sha256 manifests/corrective-files.sha256 manifests/
+COPY patches/ patches/
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN bash build/apply-corrective-patches.sh /opt/venv/lib/python3.14/site-packages && \
+    cd /opt/venv/lib/python3.14/site-packages && \
+    while read -r digest path; do \
+        install -D -m 644 "$path" "/corrected/$path" || exit 1; \
+    done < /build/manifests/corrective-files.sha256
+
+FROM ${RELEASE_BASE}
+COPY --from=patched /corrected/vllm/ /opt/venv/lib/python3.14/site-packages/vllm/

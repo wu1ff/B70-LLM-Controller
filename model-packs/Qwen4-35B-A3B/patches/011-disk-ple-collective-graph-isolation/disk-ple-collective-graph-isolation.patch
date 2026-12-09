@@ -1,0 +1,52 @@
+--- a/vllm/models/qwen4_exp/xpu/disk_ple.py
++++ b/vllm/models/qwen4_exp/xpu/disk_ple.py
+@@ -10,7 +10,9 @@
+ import numpy as np
+ import torch
+ 
++from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import get_current_vllm_config
++from vllm.distributed.parallel_state import _groups
+ from vllm.logger import init_logger
+ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+ 
+@@ -25,6 +27,21 @@
+ _quarantine: list[object] = []
+ 
+ 
++@eager_break_during_capture
++def _reduce_fp8_rows(rows: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
++    """Combine the ETP-owned FP8 rows outside PIECEWISE graph segments.
++
++    oneCCL's ARC all-reduce returns stale bytes when a breakable graph segment that
++    captured this 2-3.75 MiB message is replayed (1,152-1,728 token dispatches):
++    bytes [n - 1.875 MiB, 1.875 MiB) differ per rank and can be FP8 NaN. Run eagerly,
++    the same all-reduce is exact. FULL graphs keep it captured; they are unaffected.
++    """
++    group = _groups[group_name]()
++    if group is None:
++        raise RuntimeError(f"XPU disk PLE group {group_name} was destroyed")
++    out.copy_(group._all_reduce_out_place(rows))
++
++
+ class Qwen4ExpPLEXpuDiskEmbedding(Qwen4ExpPLEEmbedding, WeightReloadValidator):
+     def __init__(
+         self, num_embeddings: int, embedding_dim: int, *,
+@@ -197,9 +214,15 @@
+         if self._closed or self._failed or self._prepared_tokens != total_tokens:
+             raise RuntimeError("XPU disk PLE has no prepared dispatch")
+         # Only one rank contributes to each row. Preserve the raw FP8 bits.
+-        return self._reduce_etp_embeddings(
+-            self._device[:total_tokens].view(torch.float8_e4m3fn)
++        rows = self._device[:total_tokens]
++        if self.tp_size == 1:
++            return rows.view(torch.float8_e4m3fn)
++        assert self.parallel_group is not None
++        out = torch.empty_like(rows)
++        _reduce_fp8_rows(
++            rows.view(torch.int8), out.view(torch.int8), self.parallel_group.unique_name
+         )
++        return out.view(torch.float8_e4m3fn)
+ 
+     def close(self) -> None:
+         with self._lock:

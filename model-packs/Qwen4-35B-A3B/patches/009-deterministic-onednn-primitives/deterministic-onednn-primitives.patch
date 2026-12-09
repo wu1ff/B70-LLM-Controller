@@ -1,0 +1,14 @@
+--- a/vllm/v1/worker/qwen4_int4_worker.py
++++ b/vllm/v1/worker/qwen4_int4_worker.py
+@@ -11,6 +11,11 @@
+ 
+ class Qwen4Int4Worker(XPUWorker):
+     def load_model(self, *, load_dummy_weights=False):
++        # oneDNN may select a run-to-run nondeterministic bf16 matmul kernel for
++        # some shapes (the HC down+inject projection [M, 8192] x [272, 8192]^T at
++        # M = 768, 1728, 1900, 1920). Request deterministic primitives before any
++        # primitive is created, compiled or captured.
++        torch.backends.mkldnn.deterministic = True
+         super().load_model(load_dummy_weights=load_dummy_weights)
+         if load_dummy_weights:
+             return

@@ -13,5 +13,8 @@
   "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2",
   "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10",
   "base_manifest": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db",
-  "oci_config": "sha256:7706bbaeca02a7bdc574d10eb7760eb257524b15c0122d10e6fdc8437ede18bf"
+  "oci_config": "sha256:7706bbaeca02a7bdc574d10eb7760eb257524b15c0122d10e6fdc8437ede18bf",
+  "enabled_in_release": "1.0.2",
+  "preload": "LD_PRELOAD=/opt/b70-residency-shim/libl0_peer_residency_shim.so",
+  "qualified_runtime": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:c8c940e85752c10c5a528381cb3dfdc34051c67777be66ee4e4bbeb78d8782d3"
 }

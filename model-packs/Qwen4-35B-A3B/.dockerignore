@@ -5,6 +5,8 @@
 !patches/**
 !manifests
 !manifests/build-inputs.sha256
+!manifests/corrective-base-files.sha256
+!manifests/corrective-files.sha256
 !manifests/native-targets.tsv
 !manifests/model-target.json
 !manifests/model-drafter.json

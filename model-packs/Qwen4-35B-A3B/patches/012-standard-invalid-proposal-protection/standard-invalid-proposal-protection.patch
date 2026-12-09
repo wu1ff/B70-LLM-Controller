@@ -1,0 +1,16 @@
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+@@ -1000,6 +1000,13 @@
+             target_log_probs + tldevice.log1p(-ratio),
+             float("-inf"),
+         ).to(tl.float32)
++        # A proposal whose global log-sum-exp is not finite (NaN or +Inf in any
++        # vocabulary shard, or no support at all) is not a distribution. Its
++        # drafts were already rejected; resample from the target, which is the
++        # exact law when no proposal exists. Masked (-inf) entries keep the
++        # log-sum-exp finite and take the stock residual.
++        draft_valid = (draft_lse == draft_lse) & (tl.abs(draft_lse) < float("inf"))
++        residual_logits = tl.where(draft_valid, residual_logits, target_log_probs)
+     else:
+         # One-hot draft. The residual is just the target distribution with
+         # the rejected draft token probability zeroed out.

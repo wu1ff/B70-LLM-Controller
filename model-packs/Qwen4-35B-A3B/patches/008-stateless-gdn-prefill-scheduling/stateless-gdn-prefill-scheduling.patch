@@ -1,0 +1,27 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1373,15 +1373,20 @@
+                     # requests, which have output tokens.
+                     num_new_tokens = request.num_tokens - num_computed_tokens
+ 
+-                    # Pad new decode requests to uniform spec decoding size to
+-                    # preserve full cudagraph for this step.
+-                    # Not for diffusion where draft tokens can't be padded.
++                    # Pad decode requests to preserve the uniform spec graph.
++                    # A stateless Mamba/GDN row must run as a true prefill:
++                    # its chunk kernel commits the state after all input tokens,
++                    # including placeholders that verification would reject.
++                    # Diffusion has no sampled bonus token to pad.
+                     if (
+                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                         and self.num_sampled_tokens_per_step > 0
+                         and num_new_tokens == 1
+                         and not prefill_scheduled
+-                        and (scheduled_running_reqs or num_computed_tokens > 0)
++                        and (
++                            num_computed_tokens > 0
++                            or (scheduled_running_reqs and not self.has_mamba_layers)
++                        )
+                     ):
+                         padded_num_tokens = 1 + self.num_spec_tokens
+                         # Pad only when there is room for the sampled token(s).

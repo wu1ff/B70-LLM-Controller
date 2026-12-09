@@ -1,0 +1,850 @@
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -84,6 +84,9 @@
+     """Coordinate the KV cache of different KV cache groups."""
+ 
+     enable_partial_hash_hits = False
++    # Records each request's hash chain where its prefix-cache entries are
++    # published or released (target-invalid containment), or None.
++    chain_recorder = None
+ 
+     def __init__(
+         self,
+@@ -348,6 +351,8 @@
+                 retention_interval=self.retention_interval,
+                 replay_boundaries=boundaries,
+             )
++        if self.chain_recorder is not None:
++            self.chain_recorder.record(request)
+ 
+     def emit_cached_block_events(
+         self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+@@ -383,6 +388,8 @@
+         for manager in self.single_type_managers:
+             manager.cache_blocks_on_free(request)
+             manager.free(request.request_id)
++        if self.chain_recorder is not None:
++            self.chain_recorder.released(request)
+ 
+     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+         """Pop the request's bookkeeping from all single-type managers and
+@@ -402,6 +409,8 @@
+         for manager in self.single_type_managers:
+             manager.cache_blocks_on_free(request)
+             blocks.extend(manager.pop_blocks_for_free(request.request_id))
++        if self.chain_recorder is not None:
++            self.chain_recorder.released(request)
+         return blocks
+ 
+     def remove_skipped_blocks(
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -61,6 +61,7 @@
+     SchedulingPolicy,
+     create_request_queue,
+ )
++from vllm.v1.core.sched.target_containment import TargetInvalidContainment
+ from vllm.v1.core.sched.utils import check_stop, remove_all
+ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+ from vllm.v1.engine import (
+@@ -398,6 +399,11 @@
+                 self.cache_config.enable_mamba_shared_prefix_checkpoint
+             ),
+         )
++        # Fails requests whose target distribution is invalid and keeps the
++        # suspect state out of the prefix cache.
++        self.target_containment = TargetInvalidContainment(
++            self.kv_cache_manager, self.cache_config.enable_prefix_caching
++        )
+         # Mamba managers already account for their speculative state blocks.
+         num_spec_decode_tokens = (
+             1 + self.num_spec_tokens + self.num_lookahead_tokens
+@@ -1545,6 +1551,12 @@
+                         self.encoder_cache_manager.free(request)
+                     break
+ 
++                # Prefix-cache tokens this allocation obtained (before replay).
++                self.target_containment.admitted(
++                    request,
++                    num_new_local_computed_tokens + num_external_computed_tokens,
++                )
++
+                 # KVTransfer: the connector uses this info to determine
+                 # if a load is needed. Note that
+                 # This information is used to determine if a load is
+@@ -2423,6 +2435,9 @@
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+         pooler_outputs = model_runner_output.pooler_output
+         num_nans_in_logits = model_runner_output.num_nans_in_logits
++        # None: the worker did not check this step's target distributions.
++        target_checked_ids = model_runner_output.invalid_target_req_ids
++        invalid_target_ids = set(target_checked_ids or ())
+         kv_connector_output = model_runner_output.kv_connector_output
+         ec_connector_output = model_runner_output.ec_connector_output
+         cudagraph_stats = model_runner_output.cudagraph_stats
+@@ -2495,6 +2510,10 @@
+             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
+                 # skip failed or rescheduled requests from KV load failure
+                 continue
++            if invalid_target_ids and req_id in invalid_target_ids:
++                # Invalid target distribution: emit and publish nothing; the
++                # request is failed below.
++                continue
+             if request is None or request.is_finished():
+                 # The request is already finished. This can happen if the
+                 # request is aborted while the model is executing it (e.g.,
+@@ -2559,6 +2578,10 @@
+                         num_verified_tokens=num_verified,
+                     )
+ 
++            if target_checked_ids is not None and not output_is_stale:
++                # This step's distributions were valid: its state is validated.
++                self.target_containment.validated(request)
++
+             # Frees inputs held back by pending output placeholders.
+             if request.has_encoder_inputs:
+                 self._free_encoder_inputs(request)
+@@ -2754,6 +2777,31 @@
+ 
+         request_errors = self.grammar_compile_error_reqs
+         self.grammar_compile_error_reqs = {}
++        containment = None
++        if invalid_target_ids:
++            containment = self.target_containment.contain(
++                invalid_target_ids, self.requests
++            )
++            if not containment.origins:
++                # Already-submitted steps of requests failed earlier.
++                containment = None
++        if containment is not None:
++            for req_id in containment.invalid:
++                request_errors[req_id] = RequestError(
++                    code="invalid_target_distribution",
++                    message="The model produced an invalid (non-finite) target "
++                    "distribution; the request was stopped and its cached state "
++                    "invalidated. Retrying is safe.",
++                    retryable=True,
++                )
++            for req_id in containment.consumers:
++                request_errors[req_id] = RequestError(
++                    code="invalid_shared_state",
++                    message="The request reused cached state that was invalidated "
++                    "after another request produced an invalid target "
++                    "distribution. Retrying is safe.",
++                    retryable=True,
++                )
+         error_req_ids = set(request_errors)
+         error_req_ids.update(self.encoder_cache_mismatch_reqs)
+         self.encoder_cache_mismatch_reqs.clear()
+@@ -2781,6 +2829,22 @@
+                         error=request_errors.get(request.request_id),
+                     )
+                 )
++        if containment is not None:
++            # After the frees, which may publish state on release: unhash the
++            # suspect closure in every group and pool. Referenced and
++            # deferred-free blocks keep their references.
++            self.target_containment.unhash(containment)
++            logger.warning(
++                "Invalid target distribution: failed %s; consumers failed %s; "
++                "origins (req, frontier, hit, suspect_from) %s; closure %d hashes; "
++                "unhashed %d cached blocks (%d still referenced)",
++                containment.invalid,
++                containment.consumers,
++                containment.origins,
++                len(containment.closure),
++                containment.unhashed_blocks,
++                containment.unhashed_referenced,
++            )
+ 
+         # KV Connector: update state for finished KV Transfers.
+         if kv_connector_output:
+--- /dev/null
++++ b/vllm/v1/core/sched/target_containment.py
+@@ -0,0 +1,254 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
++"""Prefix-cache containment for requests whose target distribution was invalid.
++
++Every prefix-cache key in every KV cache group and pool is
++``(request.block_hashes[k], group_id)``: full blocks of any size use the hash at
++their last hash-block boundary, partial entries, Mamba/GDN/PLE checkpoints
++(including CoW copies and detached prefill checkpoints) and draft
++sliding-window blocks use the hash at their boundary. Containment therefore
++works on hash-chain positions, not on block tables or block ids:
++
++* Origin. A request's *validated frontier* is the number of its tokens whose
++  state fed a valid target distribution produced by this request (every
++  scheduled request samples a row each step, including non-final prefill
++  chunks). Anything before the frontier, including the shared prefix the request
++  obtained from the cache, demonstrably produced a finite distribution, so the
++  suspect range starts at the frontier's hash block. With no valid step since
++  admission the origin cannot be excluded from the admission-hit prefix, so the
++  suspect range starts at hash block 0: the hit prefix and everything newly
++  published are invalidated.
++* Descendants. Prefix-cache entries derived from a suspect position are exactly
++  the entries whose hash chain passes through it. A parent index (hash ->
++  previous hash), recorded from every request's chain while it lives, gives that
++  closure, including entries published by requests that have since finished.
++* Invalidation. Every cached copy of every key (closure hash, group) in every
++  pool is unhashed via ``BlockPool._maybe_evict_cached_block``: reference
++  counts, free-queue membership, block tables and deferred frees are untouched,
++  so referenced storage is never freed early; it is simply unreachable.
++* Consumers. A live request depends on suspect state iff it obtained a cache hit
++  covering a suspect position of the same chain and has not yet produced a
++  valid distribution covering that hit. Copied recurrent state is covered
++  because it can only come from such a hit, whatever the request's current
++  block tables hold. Dependent requests are failed; their recurrent state cannot
++  be reconstructed safely.
++"""
++
++from collections import OrderedDict
++from collections.abc import Iterable, Mapping
++from dataclasses import dataclass, field
++
++from vllm.logger import init_logger
++from vllm.v1.core.kv_cache_utils import (
++    BlockHash,
++    get_block_hash,
++    make_block_hash_with_group_id,
++)
++from vllm.v1.request import Request
++
++logger = init_logger(__name__)
++
++_RECENT_FINISHED = 256
++
++
++@dataclass
++class ContainmentReport:
++    invalid: list[str] = field(default_factory=list)
++    consumers: list[str] = field(default_factory=list)
++    origins: list[tuple[str, int, int, int]] = field(default_factory=list)
++    closure: set[BlockHash] = field(default_factory=set)
++    unhashed_blocks: int = 0
++    unhashed_referenced: int = 0
++
++
++class TargetInvalidContainment:
++    def __init__(self, kv_cache_manager, enable_caching: bool):
++        coordinator = kv_cache_manager.coordinator
++        self.coordinator = coordinator
++        self.enable_caching = enable_caching
++        pool = coordinator.block_pool
++        self.hash_block_size = pool.hash_block_size
++        self.lookahead = pool.num_hash_lookahead_tokens
++        self.num_groups = len(coordinator.kv_cache_config.kv_cache_groups)
++        self.pools = list(
++            dict.fromkeys(
++                [pool] + [m.block_pool for m in coordinator.single_type_managers]
++            )
++        )
++        max_block = max([m.block_size for m in coordinator.single_type_managers] + [1])
++        capacity = sum(p.num_gpu_blocks for p in self.pools) * max(
++            1, max_block // self.hash_block_size
++        )
++        self.cap = max(1 << 18, 4 * capacity)
++        # hash -> parent hash (None for the first hash block of a chain).
++        self.parent: dict[BlockHash, BlockHash | None] = {}
++        # Live requests: their hash list (shared, mutated in place) and how far
++        # it has been recorded (count, last recorded hash object).
++        self.chains: dict[str, list[BlockHash]] = {}
++        self.recorded: dict[str, tuple[int, BlockHash | None]] = {}
++        # Tokens obtained from the prefix cache at the current allocation.
++        self.hit: dict[str, int] = {}
++        # Validated frontier (tokens) since the current allocation.
++        self.frontier: dict[str, int] = {}
++        # Finished requests whose in-flight output may still arrive.
++        self.recent: OrderedDict[str, tuple[list[BlockHash], int]] = OrderedDict()
++        # Requests already failed by containment: invalid outputs of their
++        # already-submitted steps are explained by the containment that failed
++        # them (their state beyond its suspect position is in that closure).
++        self.contained: OrderedDict[str, None] = OrderedDict()
++        self.num_events = 0
++        coordinator.chain_recorder = self
++
++    # ---- recording (called by the coordinator and the scheduler) ----------
++
++    def record(self, request: Request) -> None:
++        rid = request.request_id
++        hashes = request.block_hashes
++        self.chains[rid] = hashes
++        n = len(hashes)
++        done, last = self.recorded.get(rid, (0, None))
++        if done > n or (done and hashes[done - 1] is not last):
++            done = 0  # truncated (and maybe regrown): re-record from the start
++        parent = self.parent
++        for i in range(done, n):
++            parent[hashes[i]] = hashes[i - 1] if i else None
++        self.recorded[rid] = (n, hashes[n - 1] if n else None)
++        if len(parent) > self.cap:
++            self._prune()
++
++    def released(self, request: Request) -> None:
++        """The request's blocks were returned (finish or preemption)."""
++        self.record(request)
++        rid = request.request_id
++        self.hit.pop(rid, None)
++        frontier = self.frontier.pop(rid, 0)
++        if request.is_finished():
++            self.recent[rid] = (request.block_hashes, frontier)
++            while len(self.recent) > _RECENT_FINISHED:
++                self.recent.popitem(last=False)
++            self.chains.pop(rid, None)
++            self.recorded.pop(rid, None)
++
++    def admitted(self, request: Request, hit_tokens: int) -> None:
++        self.hit[request.request_id] = hit_tokens
++        self.frontier.pop(request.request_id, None)
++
++    def validated(self, request: Request) -> None:
++        """A valid target distribution was produced from this request's state."""
++        self.frontier[request.request_id] = max(
++            0, request.num_computed_tokens - request.num_in_flight_tokens
++        )
++
++    # ---- containment ------------------------------------------------------
++
++    def contain(
++        self, invalid_req_ids: Iterable[str], requests: Mapping[str, Request]
++    ) -> ContainmentReport:
++        """Find the suspect closure and the dependent live requests.
++
++        Must run before the failing requests are freed; `unhash` runs after.
++        """
++        report = ContainmentReport()
++        hbs = self.hash_block_size
++        origins: list[tuple[int, BlockHash]] = []
++        for rid in invalid_req_ids:
++            if rid in self.contained:
++                continue
++            request = requests.get(rid)
++            if request is not None and not request.is_finished():
++                self.record(request)
++                hashes = request.block_hashes
++                frontier = self.frontier.get(rid, 0)
++                hit = self.hit.get(rid, 0)
++                report.invalid.append(rid)
++            elif rid in self.recent:
++                hashes, frontier = self.recent[rid]
++                hit = -1
++            else:
++                continue
++            k0 = max(0, frontier - self.lookahead) // hbs
++            report.origins.append((rid, frontier, hit, k0 * hbs))
++            if k0 < len(hashes):
++                origins.append((k0, hashes[k0]))
++        if not origins:
++            return report
++        # Live chains may extend suspect positions without having freed yet.
++        for request in requests.values():
++            if not request.is_finished():
++                self.record(request)
++        invalid = set(report.invalid)
++        for rid, request in requests.items():
++            if rid in invalid or request.is_finished():
++                continue
++            hit = self.hit.get(rid, 0)
++            # A consumer whose own valid distribution already covers its hit
++            # demonstrably did not obtain invalid state; it keeps running under
++            # its own per-step check.
++            if self.frontier.get(rid, 0) >= hit:
++                continue
++            hashes = request.block_hashes
++            if any(
++                hit > k0 * hbs and len(hashes) > k0 and hashes[k0] == h
++                for k0, h in origins
++            ):
++                report.consumers.append(rid)
++        if self.enable_caching:
++            report.closure = self._descendants({h for _, h in origins})
++        for rid in report.invalid + report.consumers:
++            self.contained[rid] = None
++        while len(self.contained) > _RECENT_FINISHED:
++            self.contained.popitem(last=False)
++        return report
++
++    def unhash(self, report: ContainmentReport) -> None:
++        for h in report.closure:
++            for gid in range(self.num_groups):
++                key = make_block_hash_with_group_id(h, gid)
++                for pool in self.pools:
++                    cache = pool.cached_block_hash_to_block
++                    while (block := cache.get_one_block(key)) is not None:
++                        if block.ref_cnt > 0:
++                            report.unhashed_referenced += 1
++                        if not pool._maybe_evict_cached_block(block):
++                            break
++                        report.unhashed_blocks += 1
++        self.num_events += 1
++
++    def _descendants(self, roots: set[BlockHash]) -> set[BlockHash]:
++        children: dict[BlockHash, list[BlockHash]] = {}
++        for h, p in self.parent.items():
++            if p is not None:
++                children.setdefault(p, []).append(h)
++        closure = set(roots)
++        stack = list(roots)
++        while stack:
++            for child in children.get(stack.pop(), ()):
++                if child not in closure:
++                    closure.add(child)
++                    stack.append(child)
++        return closure
++
++    def _prune(self) -> None:
++        live: set[BlockHash] = set()
++        for pool in self.pools:
++            live.update(get_block_hash(k) for k in pool.cached_block_hash_to_block._cache)
++        for hashes in self.chains.values():
++            live.update(hashes)
++        for hashes, _ in self.recent.values():
++            live.update(hashes)
++        parent = self.parent
++        keep: dict[BlockHash, BlockHash | None] = {}
++        for h in live:
++            while h is not None and h not in keep and h in parent:
++                p = parent[h]
++                keep[h] = p
++                h = p
++        before = len(parent)
++        self.parent = keep
++        if len(keep) > self.cap * 3 // 4:
++            self.cap *= 2
++        logger.info(
++            "Target containment parent index pruned %d -> %d (cap %d)",
++            before, len(keep), self.cap,
++        )
+--- a/vllm/v1/outputs.py
++++ b/vllm/v1/outputs.py
+@@ -336,6 +336,10 @@
+     # req_id -> num_nans_in_logits
+     num_nans_in_logits: dict[str, int] | None = None
+ 
++    # Requests whose target distribution was invalid (NaN/+inf, or no finite
++    # entry) this step. None: not checked; [] : checked, all valid.
++    invalid_target_req_ids: list[str] | None = None
++
+     # information related to cudagraph execution
+     cudagraph_stats: CUDAGraphStat | None = None
+ 
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -158,6 +158,9 @@
+             self.num_nans: np.ndarray | None = None
+             if sampler_output.num_nans is not None:
+                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
++            self.invalid_target: np.ndarray | None = None
++            if sampler_output.invalid_target is not None:
++                self.invalid_target = async_copy_to_np(sampler_output.invalid_target)
+             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+             self.num_drafted_tokens_per_req_np = (
+                 async_copy_to_np(num_drafted_tokens_per_req)
+@@ -221,6 +224,13 @@
+                 self.sampling_mask_tensors.tolists(self.num_sampled_tokens_np)
+             )
+ 
++        if self.invalid_target is not None:
++            # A list (possibly empty) marks the step as checked.
++            req_ids = self.model_runner_output.req_ids
++            self.model_runner_output.invalid_target_req_ids = [
++                req_ids[i] for i in np.flatnonzero(self.invalid_target[: len(req_ids)])
++            ]
++
+         if self.num_nans is not None:
+             self.model_runner_output.num_nans_in_logits = dict(
+                 zip(self.model_runner_output.req_ids, self.num_nans.tolist())
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -169,6 +169,7 @@
+     gather_sampler_output,
+ )
+ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
++from vllm.v1.worker.gpu.sample.target_validity import invalid_target_requests
+ from vllm.v1.worker.gpu.sample.output import SamplerOutput
+ from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+ from vllm.v1.worker.gpu.sample.sampler import Sampler
+@@ -1084,6 +1085,7 @@
+ 
+         # Default pass: compiles the kernels the first real step uses (logits in
+         # the model dtype, no per-request processing).
++        invalid_target_requests(logits, dummy_input_batch.cu_num_logits)
+         self.sampler(logits, dummy_input_batch)
+         if current_platform.is_cpu():
+             # The CPU worker sizes the KV cache from process RSS, which would
+@@ -1850,6 +1852,16 @@
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
++        # Check the unmasked target distribution of every row (first-token,
++        # chunk-end, verify and bonus rows) before any -inf mask is applied.
++        # On the sharded path these are this rank's requests; the flags travel
++        # with the gathered sampler output.
++        invalid_target = (
++            invalid_target_requests(logits, input_batch.cu_num_logits)
++            if input_batch.num_reqs > 0
++            else None
++        )
++
+         if self.sampler is not None:
+             # the exact small-k filter relies on unmasked vocabularies.
+             self.sampler.sampling_states.exact_topk_ok = (
+@@ -1899,6 +1911,9 @@
+             finally:
+                 states.verify_row_filter = False
+ 
++        if sampler_output is not None:
++            sampler_output.invalid_target = invalid_target
++
+         if shard_metadata is not None:
+             # Gather the sharded sampler outputs from the TP ranks into a single
+             # sampler output.
+--- a/vllm/v1/worker/gpu/sample/batch_shard.py
++++ b/vllm/v1/worker/gpu/sample/batch_shard.py
+@@ -462,7 +462,9 @@
+ 
+ 
+ @triton.jit(
+-    do_not_specialize=["max_num_logits_per_req", "num_src_cols", "packed_stride"]
++    do_not_specialize=[
++        "max_num_logits_per_req", "num_src_cols", "packed_stride", "invalid_col"
++    ]
+ )
+ def _pack_sampler_output_kernel(
+     packed_ptr,
+@@ -473,6 +475,8 @@
+     num_rejected_ptr,
+     num_nans_ptr,
+     local_cu_num_logits_ptr,
++    invalid_target_ptr,
++    invalid_col,
+     max_num_logits_per_req,
+     num_src_cols,
+     BLOCK_SIZE: tl.constexpr,
+@@ -480,6 +484,10 @@
+     req_idx = tl.program_id(0)
+     cols = tl.arange(0, BLOCK_SIZE)
+     row_ptr = packed_ptr + req_idx * packed_stride
++    invalid = tl.zeros((), dtype=tl.int64)
++    if invalid_target_ptr is not None:
++        invalid = tl.load(invalid_target_ptr + req_idx).to(tl.int64)
++    tl.store(row_ptr + invalid_col, invalid)
+ 
+     token_ids = tl.load(
+         sampled_token_ids_ptr + req_idx * sampled_token_ids_stride + cols,
+@@ -503,7 +511,9 @@
+         )
+ 
+ 
+-@triton.jit(do_not_specialize=["max_num_logits_per_req", "gathered_stride"])
++@triton.jit(
++    do_not_specialize=["max_num_logits_per_req", "gathered_stride", "invalid_col"]
++)
+ def _unpack_gathered_output_kernel(
+     gathered_ptr,
+     gathered_stride,
+@@ -512,12 +522,17 @@
+     num_sampled_ptr,
+     num_rejected_ptr,
+     num_nans_ptr,
++    invalid_target_ptr,
++    invalid_col,
+     max_num_logits_per_req,
+     BLOCK_SIZE: tl.constexpr,
+ ):
+     req_idx = tl.program_id(0)
+     src = tl.load(gathered_src_indices_ptr + req_idx)
+     row_ptr = gathered_ptr + src * gathered_stride
++    tl.store(
++        invalid_target_ptr + req_idx, tl.load(row_ptr + invalid_col).to(tl.int32)
++    )
+     cols = tl.arange(0, BLOCK_SIZE)
+     mask = cols < max_num_logits_per_req
+ 
+@@ -728,7 +743,9 @@
+     logprobs_dims: tuple[int, int] | None = None,
+ ) -> SamplerOutput:
+     max_num_logits_per_req = metadata.max_num_logits_per_req
+-    num_packed_cols = max_num_logits_per_req + 2 + (1 if gather_num_nans else 0)
++    # Last column: the owning rank's invalid-target flag for the request.
++    invalid_col = max_num_logits_per_req + 2 + (1 if gather_num_nans else 0)
++    num_packed_cols = invalid_col + 1
+     block_size = triton.next_power_of_2(max_num_logits_per_req)
+ 
+     # Pack the sampler output tensors (excluding logprobs) into a single
+@@ -753,6 +770,8 @@
+             local_output.num_rejected,
+             local_output.num_nans if gather_num_nans else None,
+             local_batch.cu_num_logits if gather_num_nans else None,
++            local_output.invalid_target,
++            invalid_col,
+             max_num_logits_per_req,
+             num_src_cols,
+             BLOCK_SIZE=block_size,
+@@ -779,6 +798,7 @@
+         if gather_num_nans
+         else None
+     )
++    invalid_target = torch.empty(num_reqs, dtype=torch.int32, device=device)
+     _unpack_gathered_output_kernel[(num_reqs,)](
+         gathered,
+         gathered.stride(0),
+@@ -787,6 +807,8 @@
+         num_sampled,
+         num_rejected,
+         num_nans,
++        invalid_target,
++        invalid_col,
+         max_num_logits_per_req,
+         BLOCK_SIZE=block_size,
+     )
+@@ -796,4 +818,5 @@
+         num_nans=num_nans,
+         num_sampled=num_sampled,
+         num_rejected=num_rejected,
++        invalid_target=invalid_target,
+     )
+--- a/vllm/v1/worker/gpu/sample/output.py
++++ b/vllm/v1/worker/gpu/sample/output.py
+@@ -22,6 +22,9 @@
+     num_sampled: torch.Tensor
+     num_rejected: torch.Tensor
+     sampling_mask_tensors: SamplingMaskTensors | None = None
++    # int32 [num_requests]: 1 when a target distribution of the request was
++    # invalid this step (see target_validity). None: not checked.
++    invalid_target: torch.Tensor | None = None
+ 
+ 
+ @triton.jit
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/target_validity.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified for the Qwen4 XPU runtime.
++"""Per-request detection of invalid target distributions.
++
++A target row is invalid when it holds a NaN or +inf, or has no finite entry at
++all. Masks (top-k/top-p/min-p, grammar bitmasks, banned tokens) only write -inf
++and always keep at least one candidate, so the rule never fires on legitimate
++filtering whether it is applied before or after masking. Callers apply it to the
++full-vocabulary target logits before masking.
++
++Two fixed-shape kernels with no host synchronisation, so the check can run
++inside captured sampler graphs: a (row, vocab block) partial pass and a
++per-request reduction over the request's rows.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_BLOCK = 8192
++
++
++@triton.jit
++def _row_block_kernel(x_ptr, x_stride, part_ptr, num_blocks, vocab_size, BLOCK: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    blk = tl.program_id(1)
++    cols = blk * BLOCK + tl.arange(0, BLOCK)
++    x = tl.load(
++        x_ptr + row * x_stride + cols, mask=cols < vocab_size, other=float("-inf")
++    ).to(tl.float32)
++    # NaN compares unequal to itself and fails both bounds below.
++    bad = (x != x) | (x == float("inf"))
++    finite = (x > float("-inf")) & (x < float("inf"))
++    bits = tl.max(bad.to(tl.int32), axis=0) | (tl.max(finite.to(tl.int32), axis=0) << 1)
++    tl.store(part_ptr + row * num_blocks + blk, bits)
++
++
++@triton.jit
++def _request_kernel(part_ptr, num_blocks, cu_ptr, out_ptr, PADDED_BLOCKS: tl.constexpr):
++    req = tl.program_id(0)
++    start = tl.load(cu_ptr + req)
++    end = tl.load(cu_ptr + req + 1)
++    blocks = tl.arange(0, PADDED_BLOCKS)
++    invalid = tl.zeros((), dtype=tl.int32)
++    for row in range(start, end):
++        bits = tl.load(
++            part_ptr + row.to(tl.int64) * num_blocks + blocks,
++            mask=blocks < num_blocks,
++            other=0,
++        )
++        has_bad = tl.max(bits & 1, axis=0)
++        has_finite = tl.max((bits >> 1) & 1, axis=0)
++        invalid = invalid | has_bad | (1 - has_finite)
++    tl.store(out_ptr + req, invalid)
++
++
++def invalid_target_requests(logits: torch.Tensor, cu_num_logits: torch.Tensor) -> torch.Tensor:
++    """int32 [num_requests]: 1 if any of the request's target rows is invalid.
++
++    `logits` is [num_rows, vocab] (row stride arbitrary, unit column stride);
++    `cu_num_logits` is the int32 [num_requests + 1] row offsets on device.
++    """
++    num_reqs = cu_num_logits.shape[0] - 1
++    num_rows, vocab_size = logits.shape
++    if num_reqs <= 0 or num_rows == 0:
++        return torch.zeros(max(num_reqs, 0), dtype=torch.int32, device=logits.device)
++    out = torch.empty(num_reqs, dtype=torch.int32, device=logits.device)
++    assert logits.stride(1) == 1
++    num_blocks = triton.cdiv(vocab_size, _BLOCK)
++    part = torch.empty(num_rows * num_blocks, dtype=torch.int32, device=logits.device)
++    _row_block_kernel[(num_rows, num_blocks)](
++        logits, logits.stride(0), part, num_blocks, vocab_size, BLOCK=_BLOCK, num_warps=8
++    )
++    _request_kernel[(num_reqs,)](
++        part, num_blocks, cu_num_logits, out,
++        PADDED_BLOCKS=triton.next_power_of_2(num_blocks), num_warps=1,
++    )
++    return out
++
++
++def invalid_target_rows(logits: torch.Tensor, row_offsets: torch.Tensor) -> torch.Tensor:
++    """Per-row form for fixed-row sampler graphs; `row_offsets` is arange(rows + 1)."""
++    return invalid_target_requests(logits, row_offsets)
+--- a/vllm/v1/worker/gpu/sample/verify_position_graph.py
++++ b/vllm/v1/worker/gpu/sample/verify_position_graph.py
+@@ -9,6 +9,7 @@
+ from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+ from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
+ from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.sample.target_validity import invalid_target_rows
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+ 
+@@ -62,13 +63,15 @@
+ 
+ 
+ @triton.jit
+-def _commit(PACK, OUT, N):
++def _commit(PACK, OUT, N, INV):
++    # Lane layout: token << 2 | invalid-target << 1 | accepted.
+     req = tl.program_id(0)
+     i = tl.arange(0, 8)
+     v = tl.load(PACK + req * 8 + i)
+     last = tl.min(tl.where(((v & 1) == 0) | (i == 7), i, 8), 0)
+-    tl.store(OUT + req * 8 + i, tl.where(i <= last, v >> 1, -1))
++    tl.store(OUT + req * 8 + i, tl.where(i <= last, v >> 2, -1))
+     tl.store(N + req, last + 1)
++    tl.store(INV + req, tl.max(((v >> 1) & 1).to(tl.int32), 0))
+ 
+ 
+ def eligible(r, b, g):
+@@ -144,13 +147,17 @@
+         steps = torch.arange(2 * width, device=dev, dtype=torch.int32) % 2
+         fs = torch.empty(cache.shape[0] * 7, device=dev, dtype=torch.int64)
+         ft = torch.empty_like(fs, dtype=torch.float32)
+-        self.constants = (cu, steps, fs, ft, flat)
++        rows = torch.arange(width + 1, device=dev, dtype=torch.int32)
++        self.constants = (cu, steps, fs, ft, flat, rows)
+ 
+         def forward():
+             x = r.model.compute_logits_local(self.hidden)
+             x = all_to_all_vocab_shards(x, [width] * tp, width)[
+                 :, : r.vocab_size
+             ].contiguous()
++            # This rank owns `width` full-vocabulary rows; check them before
++            # temperature and top-k/top-p. The bit rides on the existing gather.
++            bad = invalid_target_rows(x, rows).to(torch.int64)
+             idx = cu.new_empty(width)
+             fd = self.draft.new_empty(2 * width)
+             fp = self.pos.new_empty(2 * width)
+@@ -196,19 +203,20 @@
+                 skip_masked_vocab_blocks=not greedy,
+             )
+             packed = tensor_model_parallel_all_gather(
+-                (tok[:, 0] << 1) | (count > 1).to(torch.int64), dim=0
++                (tok[:, 0] << 2) | (bad << 1) | (count > 1).to(torch.int64), dim=0
+             )
+             out = tok.new_empty(n, 8)
+             c = count.new_empty(n)
+-            _commit[(n,)](packed, out, c, num_warps=1)
+-            return out, c
++            inv = count.new_empty(n, dtype=torch.int32)
++            _commit[(n,)](packed, out, c, inv, num_warps=1)
++            return out, c, inv
+ 
+         # The dry run initializes lazy kernels and the XCCL shape. Capture uses
+         # only fixed inputs, rank-local scratch and persistent request-state tables.
+         forward()
+         self.graph = torch.xpu.XPUGraph()
+         with torch.xpu.graph(self.graph, pool=pool):
+-            self.out, self.count = forward()
++            self.out, self.count, self.invalid = forward()
+ 
+     def stage(self, h, d, p, s):
+         self.hidden.copy_(h)
+@@ -288,4 +296,6 @@
+         b.idx_mapping,
+         r.req_states.prefill_len.gpu,
+     )
+-    return SamplerOutput(out, None, None, count, rejected), count, rejected
++    output = SamplerOutput(out, None, None, count, rejected)
++    output.invalid_target = graph.invalid.clone()
++    return output, count, rejected
+--- a/vllm/v1/worker/gpu/sample/verify_row_sampler.py
++++ b/vllm/v1/worker/gpu/sample/verify_row_sampler.py
+@@ -7,6 +7,7 @@
+ from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+ from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
+ from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.sample.target_validity import invalid_target_rows
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+ 
+@@ -24,12 +25,14 @@
+ 
+ 
+ @triton.jit
+-def _commit(P, Y, L):
++def _commit(P, Y, L, INV):
++    # Lane layout: token << 2 | invalid-target << 1 | accepted.
+     i = tl.arange(0, 8)
+     v = tl.load(P + i)
+     end = tl.min(tl.where(((v & 1) == 0) | (i == 7), i, 8), axis=0)
+-    tl.store(Y + i, tl.where(i <= end, v >> 1, -1))
++    tl.store(Y + i, tl.where(i <= end, v >> 2, -1))
+     tl.store(L, end + 1)
++    tl.store(INV, tl.max(((v >> 1) & 1).to(tl.int32), axis=0))
+ 
+ 
+ def run(runner, hidden, batch):
+@@ -46,6 +49,13 @@
+     logits = all_to_all_vocab_shards(logits, [width] * tp, width)[
+         :, : runner.vocab_size
+     ]
++    # This rank's full-vocabulary rows, checked before any filtering.
++    rows = getattr(runner, "_verify_row_valid_rows", None)
++    if rows is None or rows.numel() != width + 1:
++        rows = runner._verify_row_valid_rows = torch.arange(
++            width + 1, device=hidden.device, dtype=torch.int32
++        )
++    bad = invalid_target_rows(logits, rows).to(torch.int64)
+     draft, pos = gather_draft_sampled(
+         batch.input_ids,
+         batch.positions,
+@@ -114,11 +124,14 @@
+         use_fp64=sampler.use_fp64_gumbel,
+         skip_masked_vocab_blocks=bool(sampler.may_mask_logits[slot]),
+     )
+-    packed = (tokens[:, 0].to(torch.int64) << 1) | (count > 1).to(torch.int64)
++    packed = (
++        (tokens[:, 0].to(torch.int64) << 2) | (bad << 1) | (count > 1).to(torch.int64)
++    )
+     result = tensor_model_parallel_all_gather(packed, dim=0)
+     committed = tokens.new_empty(1, 8)
+     n = count.new_empty(1)
+-    _commit[(1,)](result, committed, n, num_warps=1)
++    invalid = count.new_empty(1, dtype=torch.int32)
++    _commit[(1,)](result, committed, n, invalid, num_warps=1)
+     n, rejected = get_num_sampled_and_rejected(
+         n,
+         batch.seq_lens,
+@@ -127,4 +140,5 @@
+         runner.req_states.prefill_len.gpu,
+     )
+     output = SamplerOutput(committed, None, None, n, rejected)
++    output.invalid_target = invalid
+     return output, n, rejected

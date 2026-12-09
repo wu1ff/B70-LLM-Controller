@@ -3,7 +3,7 @@
   "min_controller_version": "1.0.2",
   "id": "qwen4-35b-a3b-b70",
   "name": "Qwen4-35B-A3B INT4 DFlash2",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "models": [
     {
       "id": "qwen4-35b-a3b-int4",
@@ -214,8 +214,8 @@
     {
       "id": "qwen4-int4-runtime",
       "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2",
-      "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10",
-      "digest": "sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10",
+      "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:c8c940e85752c10c5a528381cb3dfdc34051c67777be66ee4e4bbeb78d8782d3",
+      "digest": "sha256:c8c940e85752c10c5a528381cb3dfdc34051c67777be66ee4e4bbeb78d8782d3",
       "persistent_jit_cache": true,
       "container_port": 8000,
       "health_path": "/health",

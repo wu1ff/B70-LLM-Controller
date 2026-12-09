@@ -1,0 +1,19 @@
+{
+  "version": "1.0.2",
+  "release_tag": "qwen4-35b-a3b-v1.0.2",
+  "platform": "linux/amd64",
+  "image": "ghcr.io/wu1ff/qwen4-35b-a3b-b70:vllm-dflash2",
+  "registry": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:c8c940e85752c10c5a528381cb3dfdc34051c67777be66ee4e4bbeb78d8782d3",
+  "oci_config": "sha256:22e1d30bb8e0c64c9ced25ae1921ad82650f041f555a1d2e08ba8d771c73b43c",
+  "embedded_oci_version": "1.0.1",
+  "layers": 30,
+  "runtime_base": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:9f4bb39a8bec84d5d4ff33ed5b816c7659a2a4fc28d9f7574322b3b6bb4cbd10",
+  "original_runtime_base": "ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db",
+  "corrective_series": "patches/corrective-series.txt",
+  "foundation_files": "manifests/corrective-base-files.sha256",
+  "installed_files": "manifests/corrective-files.sha256",
+  "residency_manifest": "manifests/residency-shim.json",
+  "controller_minimum": "1.0.2",
+  "source_archive": "release-1.0.2-source.tar.gz",
+  "pack_archive": "qwen4-35b-a3b-b70-1.0.2.tar.gz"
+}

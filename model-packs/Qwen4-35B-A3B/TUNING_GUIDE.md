@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B: a practical vLLM DFlash2 tuning guide
 
-Qwen4-35B-A3B 1.0.1 serves a group-32 INT4 target and the trained BF16 DFlash2 drafter on two or four Intel Arc Pro B70 GPUs. The release uses BF16 caches, native Qwen4 sparse attention and STANDARD verification. Its development path started with the official FP8 checkpoint. The INT4 checkpoint first earned its place through memory capacity. Faster native routed execution, sparse attention and distributed vocabulary work later made it the stronger serving implementation. Version 1.0.1 also contains the host-memory cost of Level Zero peer residency. [Residency implementation](#level-zero-peer-residency)
+Qwen4-35B-A3B 1.0.2 serves a group-32 INT4 target and the trained BF16 DFlash2 drafter on two or four Intel Arc Pro B70 GPUs. The release uses BF16 caches, native Qwen4 sparse attention and STANDARD verification. Its development path started with the official FP8 checkpoint. The INT4 checkpoint first earned its place through memory capacity. Faster native routed execution, sparse attention and distributed vocabulary work later made it the stronger serving implementation. The runtime retains the Level Zero peer-residency correction from 1.0.1. Version 1.0.2 adds generation-correctness fixes and invalid-target containment. [Residency implementation](#level-zero-peer-residency)
 
 C1–C4 denote client concurrency or occupied verifier width as indicated. K7 means seven drafted tokens. TTFT is time to first token or content-bearing update according to the client used. Component clocks, whole serving windows and practical client observations retain their original denominators in the tables below.
 
@@ -142,7 +142,7 @@ On the 1.0.0 runtime, `zeContextMakeMemoryResident` requests against a peer GPU 
 
 Patch 007 reuses the Flash-Next vLLM 1.0.6 owner-directed residency shim. A `zeMemAllocDevice` epilogue tracks successful device USM allocations by Level Zero context, base address, size and owner device. The successful `zeMemFree` callback removes the record. A `zeContextMakeMemoryResident` prologue classifies the entire requested range in its context and substitutes the owner device for an eligible peer request. The original pointer and byte count proceed through the normal loader and driver call. Owner-device requests and unclassified ranges pass through. Allocations of **4 MiB or less** keep their peer handling for runtime pools. Allocations with oneCCL (`libccl.so.*`) on the allocation call stack keep their peer handling for collectives. [Patch 007](patches/007-level-zero-peer-residency/level-zero-peer-residency.patch)
 
-The image preloads the shared object for both launch paths. Its constructor sets `ZE_ENABLE_TRACING_LAYER=1`, initializes Level Zero and enables the official loader tracer with the residency prologue and allocation/free epilogues. Tracer setup failure stops the process. Qualification checked the shim, Level Zero loader and oneCCL mappings on all GPU workers and correlated PIDs with the active tracer and callback summaries. A two-GPU probe exercised owner handling, a preserved pool peer call, a redirected 5 MiB peer call, an untracked host pointer and successful frees. Across the standalone GPU workers at readiness, `peer_suppressed` counted 343 redirects on TP2 and 882 on TP4. Controller launches recorded 343 and 897, respectively. These counters count calls. [Build integration](BUILD.md#reproduce-the-101-runtime)
+The image preloads the shared object for both launch paths. Its constructor sets `ZE_ENABLE_TRACING_LAYER=1`, initializes Level Zero and enables the official loader tracer with the residency prologue and allocation/free epilogues. Tracer setup failure stops the process. Historical residency qualification checked the shim, Level Zero loader and oneCCL mappings on all GPU workers and correlated PIDs with the active tracer and callback summaries. A two-GPU probe exercised owner handling, a preserved pool peer call, a redirected 5 MiB peer call, an untracked host pointer and successful frees. Across the standalone GPU workers at readiness, `peer_suppressed` counted 343 redirects on TP2 and 882 on TP4. Controller launches recorded 343 and 897, respectively. These counters count calls. [Build integration](BUILD.md#historical-source-foundations)
 
 | Standalone observation | 1.0.0 → 1.0.1 `GPUActive` (GiB) | Driver-accounted reduction | 1.0.0 → 1.0.1 host used (GiB) |
 | --- | ---: | ---: | ---: |
@@ -153,7 +153,7 @@ The image preloads the shared object for both launch paths. Its constructor sets
 
 Host used is `MemTotal − MemAvailable` on the 256 GiB test system. Filesystem pages remained reclaimable, including about 19.07 GiB of page-rounded PLE mappings. Physical VRAM on the serving cards at readiness stayed within 2.02 MiB per card of the 1.0.0 observations.
 
-Both topologies completed cold 32,768- and 98,304-token prompts with zero cached input tokens in the matched standalone runs. Both Controller profiles completed the cold 32,768-token check. Corrected standalone TP4 also retrieved a code near token 120,000 from a cold 196,608-token prompt. `GPUActive` peaked at 12.08 GiB, about 16 MiB above the 98,304-token sample, and physical VRAM stayed flat between those samples. The 1.0.1 KV pools remained **1,130,581 tokens on TP2** and **1,459,277 on TP4**, with four slots sharing the pool and the **1,048,576-token** input-plus-output request limit. [Corrective release parity screen](#101-residency-and-performance-qualification)
+Both topologies completed cold 32,768- and 98,304-token prompts with zero cached input tokens in the matched standalone runs. Both Controller profiles completed the cold 32,768-token check. Corrected standalone TP4 also retrieved a code near token 120,000 from a cold 196,608-token prompt. `GPUActive` peaked at 12.08 GiB, about 16 MiB above the 98,304-token sample, and physical VRAM stayed flat between those samples. The 1.0.1 KV pools remained **1,130,581 tokens on TP2** and **1,459,277 on TP4**, with four slots sharing the pool and the **1,048,576-token** input-plus-output request limit. [Historical 1.0.1 qualification](https://github.com/wu1ff/B70-LLM-Controller/blob/qwen4-35b-a3b-v1.0.1/model-packs/Qwen4-35B-A3B/TUNING_GUIDE.md#101-residency-and-performance-qualification)
 
 ## 8. Attention, prefill, admission and cache capacity
 
@@ -191,7 +191,7 @@ The target's QSA main and compressed-index pages, GDN groups, PLE convolution an
 
 ## 10. The selected vLLM implementation
 
-The 1.0.0 base applies patches 001–004 to the pinned vLLM source and 005–006 to the pinned vLLM XPU kernel tree. Native GDN, HC and W4A16 libraries are built against the pinned SYCL-TLA headers and oneAPI ABI. The vendored XPU runtime wheel supplies the remaining inherited operators. The selected base passed verification of all nine library outputs and ten XPU operator registrations. The native source includes the final grouped/prefill template rename and removes unused register-ring, fused decode/scale, scale-prefetch and spread-tile experiments from the shipped headers. The recorded cleanup rebuild matched the nine native binaries byte for byte. The 1.0.1 recipe applies patch 007 in a separate shim stage against the immutable base. It copies the resulting shared object into one additional layer and sets the default `LD_PRELOAD`. [Build recipe](build/Dockerfile.residency) · [Residency build manifest](manifests/residency-shim.json)
+The 1.0.0 base applies patches 001–004 to the pinned vLLM source and 005–006 to the pinned vLLM XPU kernel tree. Native GDN, HC and W4A16 libraries are built against the pinned SYCL-TLA headers and oneAPI ABI. The vendored XPU runtime wheel supplies the remaining inherited operators. The selected base passed verification of all nine library outputs and ten XPU operator registrations. The native source includes the final grouped/prefill template rename and removes unused register-ring, fused decode/scale, scale-prefetch and spread-tile experiments from the shipped headers. The recorded cleanup rebuild matched the nine native binaries byte for byte. The 1.0.1 recipe applies patch 007 in a separate shim stage against the immutable base. It copies the resulting shared object into one additional layer and sets the default `LD_PRELOAD`. [Build recipe](build/Dockerfile.residency) · [Residency build manifest](manifests/residency-shim.json) Version 1.0.2 applies patches 008–013 over the immutable 1.0.1 runtime, covering 15 installed vLLM files. [Corrective builds](BUILD.md) · [Full patch inventory](patches/README.md)
 
 | Patch | Selected implementation and reason | Release source |
 | --- | --- | --- |
@@ -247,120 +247,134 @@ QWEN4_XPU_W4A16_PREFILL=1
 QWEN4_XPU_W4A16_ROUTED=1
 ```
 
-The source distribution carries the checksummed patches, pinned manifests, recipes, profiles and licenses. Rebuilding the 1.0.0 base adds separately obtained source archives and the Transformers wheel. The 1.0.1 recipe consumes the immutable base and builds the shim against its Level Zero loader. Checkpoints and the runtime compiler cache are consumed at serving time. [Build instructions](BUILD.md) · [Patch inventory](patches/README.md) · [Native target list](manifests/native-targets.tsv) · [Source checksums](SHA256SUMS)
+The source distribution carries the checksummed patches, pinned manifests, recipes, profiles and licenses. Rebuilding the 1.0.0 base adds separately obtained source archives and the Transformers wheel. The 1.0.1 recipe compiles the shim against the immutable 1.0.0 base. The 1.0.2 recipe inherits that shim and verifies the reconstructed Python files against the released runtime. Checkpoints and the runtime compiler cache are consumed at serving time. [Build instructions](BUILD.md) · [Patch inventory](patches/README.md) · [Native target list](manifests/native-targets.tsv) · [Source checksums](SHA256SUMS)
 
 ## 11. Final performance and qualification
 
-The published TP2 benchmark measurements used the physical GPUs at `0000:03:00.0` and `0000:83:00.0` on the benchmark host, corresponding to PCI-ordered Level Zero affinity `0,2`. The Controller pack defaults to `0,1`.
+### Stock BetterBench 0.6.1 on the corrected runtime
 
-### BetterBench 0.6.1 on the accepted pre-packaging build
+One stock run per topology used BetterBench `v0.6.1` at `f72bb9011a830fd98e82ab89d01e549efa76e9c5` with corpus 1.0 (29 prompts, eight categories, hash `e332dceff176d033`). Both used the qualified 1.0.2 runtime with warmed persistent compiler caches. Decode and concurrency used temperature 1.0, top-p 0.95, top-k 20 and no client seed. Each topology completed 160 single-stream, 192 concurrency and 40 prefill requests, plus 34 warmups. All 392 measured requests per topology succeeded. There were no prefix-cache hits or containment events in the benchmark. [BetterBench 0.6.1][betterbench]
 
-One run per topology used BetterBench `v0.6.1` at `f72bb9011a830fd98e82ab89d01e549efa76e9c5` and corpus 1.0 (29 prompts, eight categories, hash `e332dceff176d033`). Decode and concurrency sent temperature 1.0, top-p 0.95 and top-k 20, with no client seed. Prefill explicitly sent temperature 0.0 with a 16-token output cap. Each topology completed 160 single-stream requests, 192 concurrency requests and 40 prefill requests, plus 34 warmups. All 392 measured requests succeeded. The timed benchmark build used the accepted implementation before the clean packaging rebuild. [BetterBench 0.6.1][betterbench]
+TP4 used PCI addresses `0000:03:00.0`, `0000:43:00.0`, `0000:83:00.0` and `0000:c8:00.0` (PCI-ordered affinity `0,1,2,3`). TP2 exposed only `0000:03:00.0` and `0000:83:00.0` and their DRM by-path entries (host Level Zero indices `0,2`). The Controller TP2 default is `0,1`, which selects `03:00.0` and `43:00.0` on this host.
 
-| Weighted metric | TP2 | TP4 |
+| Metric | TP2 | TP4 |
 | --- | ---: | ---: |
-| Single-stream decode, tok/s | **244.2** | **311.8** |
-| TTFT p50, ms | **51.4** | **39.8** |
-| Stream-update gap p50 / p99, ms | 14.11 / 14.90 | 10.76 / 11.15 |
-| CLI duration | 11m 53s | 9m 38s |
-| Single-stream requests reaching output cap | 127/160 | 127/160 |
+| Measured requests completed / errors | 392/392 / 0 | 392/392 / 0 |
+| CLI duration | 11m 51s | 9m 36s |
+| Single-stream requests reaching output cap | 125/160 | 128/160 |
 
-| Category | Weight | TP2 decode p50 tok/s | TP4 decode p50 tok/s | TP2 TTFT p50 / p99 ms | TP4 TTFT p50 / p99 ms | TP2 update gap p50 / p99 ms | TP4 update gap p50 / p99 ms |
+#### Single-stream decode
+
+Twenty measured requests per category. BetterBench weights code 0.30, reasoning 0.20, prose 0.15, JSON 0.15, file edit 0.10 and summarization 0.10. Chat and math carry zero weight. Stream-update gaps measure time between updates, each of which can carry multiple tokens. The TTFT p99s for 20 samples are undersampled.
+
+| Category | TP4 decode p50 (tok/s) | TP2 decode p50 | TP4 TTFT p50 / p99 (ms) | TP2 TTFT p50 / p99 | TP4 update gap p50 / p99 (ms) | TP2 update gap p50 / p99 | Tokens per update TP4 / TP2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Chat | 0.00 | 181.6 | 233.2 | 54.5 / 58.8 | 41.9 / 45.3 | 14.05 / 14.85 | 10.74 / 11.13 |
-| Code | 0.30 | 263.4 | 350.4 | 49.4 / 53.7 | 40.0 / 40.6 | 14.14 / 14.82 | 10.78 / 11.15 |
-| File edit | 0.10 | 246.0 | 341.4 | 55.7 / 61.2 | 40.8 / 48.6 | 14.18 / 15.12 | 10.80 / 11.25 |
-| JSON | 0.15 | 338.1 | 419.1 | 51.4 / 53.7 | 40.0 / 41.7 | 14.01 / 14.77 | 10.74 / 11.11 |
-| Math | 0.00 | 348.0 | 459.0 | 47.8 / 55.0 | 37.6 / 42.2 | 14.11 / 14.96 | 10.77 / 11.22 |
-| Prose | 0.15 | 163.5 | 208.0 | 51.0 / 54.5 | 36.9 / 40.6 | 14.00 / 14.88 | 10.69 / 11.06 |
-| Reasoning | 0.20 | 196.0 | 235.4 | 50.8 / 54.1 | 39.9 / 42.5 | 14.16 / 14.92 | 10.78 / 11.11 |
-| Summarization | 0.10 | 261.5 | 313.6 | 55.0 / 61.3 | 42.0 / 48.0 | 14.13 / 15.12 | 10.79 / 11.33 |
+| Chat | 227.0 | 185.6 | 42.4 / 44.7 | 53.8 / 57.2 | 10.76 / 11.16 | 14.04 / 14.64 | 2.56 / 2.58 |
+| Code | 347.9 | 264.1 | 40.1 / 40.7 | 51.8 / 52.7 | 10.78 / 11.10 | 14.15 / 14.93 | 3.26 / 3.33 |
+| File edit | 356.6 | 269.4 | 42.6 / 48.7 | 52.4 / 61.1 | 10.82 / 11.22 | 14.18 / 14.98 | 3.72 / 3.66 |
+| JSON | 407.1 | 318.3 | 39.8 / 42.0 | 51.8 / 53.9 | 10.76 / 11.08 | 14.02 / 14.66 | 4.15 / 4.25 |
+| Math | 451.8 | 342.1 | 37.7 / 41.9 | 47.5 / 54.9 | 10.78 / 11.14 | 14.13 / 14.96 | 4.49 / 4.57 |
+| Prose | 212.0 | 168.3 | 38.0 / 40.5 | 48.5 / 54.3 | 10.71 / 11.01 | 14.02 / 14.72 | 2.20 / 2.26 |
+| Reasoning | 255.1 | 181.0 | 39.8 / 42.0 | 51.7 / 55.5 | 10.79 / 11.11 | 14.17 / 15.01 | 2.50 / 2.47 |
+| Summarization | 325.1 | 261.7 | 42.1 / 48.3 | 55.6 / 61.1 | 10.80 / 11.18 | 14.12 / 15.01 | 3.35 / 3.43 |
+| **Weighted** | **316.4** | **241.5** | **40.1** | **51.7** | **10.77 / 11.10** | **14.12 / 14.89** | |
 
-| Concurrency (48 requests per level) | TP2 / TP4 aggregate tok/s | TP2 / TP4 median request decode tok/s | TP2 TTFT p50 / p99 ms | TP4 TTFT p50 / p99 ms |
+#### Concurrency
+
+Each level had 48 requests. Aggregate throughput divides completion tokens by the full level wall time. Per-request rates describe the distribution of individual decode rates. Two TP4 C2 TTFT observations reached 1.38 s and 1.82 s, with the other 46 at or below 72 ms.
+
+| Level | TP4 aggregate (tok/s) | TP2 aggregate | TP4 per-request decode p50 / p10 / min | TP2 per-request p50 / p10 / min | TP4 TTFT p50 / p99 (ms) | TP2 TTFT p50 / p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C1 | 292.6 | 220.6 | 338.3 / 216.1 / 169.4 | 257.9 / 157.3 / 144.9 | 40.1 / 47.7 | 51.9 / 61.2 |
+| C2 | 447.0 | 331.4 | 290.0 / 172.0 / 71.2 | 202.4 / 121.0 / 111.9 | 55.2 / 1,610.8 | 75.4 / 175.0 |
+| C3 | 599.6 | 431.7 | 264.0 / 153.8 / 133.1 | 178.3 / 112.0 / 95.2 | 60.8 / 98.3 | 83.5 / 134.0 |
+| C4 | 723.4 | 497.3 | 218.7 / 148.4 / 130.6 | 153.0 / 99.0 / 83.7 | 64.7 / 105.2 | 90.1 / 141.4 |
+
+#### Cold prefill
+
+The stock prefill phase used temperature 0, a 16-token output cap, two warmups and eight measured requests per fixture. Rates divide each actual prompt count by its TTFT before aggregation.
+
+| Fixture target | Prompt tokens p50 (TP4 / TP2) | TP4 TTFT p50 (ms) | TP2 TTFT p50 | TP4 PP tok/s low 1% / median / p99 | TP2 PP tok/s low 1% / median / p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 1,526.5 / 1,517.5 | 182.9 | 218.7 | 8,141 / **8,269** / 8,355 | 6,811 / **6,909** / 6,961 |
+| 8,000 | 5,949.5 / 5,922.5 | 825.2 | 838.6 | 7,067 / **7,195** / 7,248 | 7,025 / **7,062** / 7,182 |
+| 16,000 | 11,899.5 / 11,816.5 | 1,699.4 | 1,653.7 | 6,979 / **6,998** / 7,015 | 7,122 / **7,141** / 7,163 |
+| 32,000 | 23,608.5 / 23,562.5 | 3,435.4 | 3,319.0 | 6,850 / **6,864** / 6,886 | 7,081 / **7,104** / 7,113 |
+| 64,000 | 47,082 / 47,118 | 7,007.8 | 6,801.6 | 6,712 / **6,719** / 6,725 | 6,925 / **6,935** / 6,972 |
+
+#### Speculative acceptance
+
+These serving counter deltas cover all 426 requests per topology, including warmups and prefill. Mean acceptance length includes the anchor token. Verified proposals and acceptance are aggregated across requests.
+
+| | Drafts | Proposed = verified | Accepted | Accepted / proposed | Mean acceptance length |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TP4 | 48,730 | 341,110 | 104,984 | **30.78%** | 3.154 |
+| TP2 | 48,580 | 340,060 | 105,168 | **30.93%** | 3.165 |
+
+Accepted per draft at positions 1–7 was 69.6%, 47.2%, 32.7%, 24.0%, 18.2%, 13.9% and 10.9% on TP2. On TP4 it was 69.4%, 46.9%, 32.5%, 23.8%, 18.0%, 13.9% and 10.9%.
+
+### Correctness incidents and corrections
+
+On the earlier runtime, a long, tool-enabled multimodal continuation intermittently degenerated into repeated punctuation from its first generated token. In a failing replay, STANDARD accepted none of the first 329 proposals. Follow-up traffic could reuse affected automatic prefix cache (APC) state, and a separate drafter defect could spread non-finite values to a neighboring request. A separate repetition report had near-maximal acceptance and remains unexplained.
+
+Special thanks to [Jayp142](https://github.com/Jayp142) for reporting the generation degeneration in [issue #11](https://github.com/wu1ff/B70-LLM-Controller/issues/11), providing detailed diagnostic evidence, and helping drive the correctness investigation that resulted in this release.
+
+**Stateless GDN scheduling.** A fresh one-token prompt with zero computed state acquired seven speculative placeholders when another request was decoding. The phase guard correctly chose PIECEWISE, but the Gated DeltaNet (GDN) prefill committed convolution and recurrent state for all eight positions. Rejecting placeholders later corrected the logical frontier after state had already been written. The scheduler now skips waiting-request padding for stateless GDN/Mamba prefills. On the corrected runtime, six solo and six mixed cases used width one with zero placeholders. A one-token extension of a 4,608-token cached prefix retained legitimate width-eight FULL dispatch. The regression used the final runner with CPU-only dispatch tracing. Greedy token parity between solo and mixed batches remains unestablished when top logits tie. [Scheduler patch](patches/008-stateless-gdn-prefill-scheduling/stateless-gdn-prefill-scheduling.patch)
+
+**oneDNN determinism.** Identical BF16 inputs to the merged hyperconnection down-and-inject projection, shaped `[M, 8192] × [272, 8192]ᵀ`, could differ by one BF16 rounding step at widths 768, 1,728, 1,900 and 1,920. Differences propagated through the target and changed logprobs. The tested operands and outputs remained finite. Each INT4 worker now enables `torch.backends.mkldnn.deterministic` before building or capturing primitives. The affected shapes reproduced deterministically after the change, with no measurable cost in the shape sweep. [oneDNN patch](patches/009-deterministic-onednn-primitives/deterministic-onednn-primitives.patch)
+
+**DFlash2 convolution isolation.** At a draft request boundary, the XPU grouped convolution could read the preceding request's last row and then multiply the product by zero. IEEE arithmetic propagates NaN from `NaN × 0` and `Inf × 0`. The load now requires the tap to be inside the current request's block and supplies zero for the masked lane. A three-request fixture poisoned boundary rows with NaN and Inf, and the corrected neighbors matched the clean run bit for bit. A finite-input comparison found only a signed-zero difference. This correction covers the XPU kernel. [Convolution patch](patches/010-dflash2-convolution-request-isolation/dflash2-convolution-request-isolation.patch)
+
+#### Four-rank oneCCL ARC graph replay
+
+The earliest non-finite incident input originated in the four-rank oneCCL ARC all-reduce combining vocabulary-sharded disk-PLE embeddings for decoder layer 1. The collective reduces an int8 view of the FP8 PLE staging bytes. With ARC enabled, consecutive replays of a PIECEWISE graph segment returned stale, rank-dependent mixtures of bytes with message sizes in the open interval from 2 to 3.75 MiB. The first replay and the eager control were exact. The production-shaped reproducer observed these affected widths and byte windows.
+
+| Prefill dispatch width (tokens) | PLE collective (MiB) | Corrupt rows, inclusive and zero-based |
+| ---: | ---: | ---: |
+| 1,152 | 2.25 | 192–959 |
+| 1,280 | 2.50 | 320–959 |
+| 1,536 | 3.00 | 576–959 |
+| 1,600 | 3.125 | 640–959 |
+| 1,728 | 3.375 | 768–959 |
+
+Widths through 1,024 and widths 1,920 and 2,048 were exact in the same production-shaped reproducer. The bad window affected about 11–67% of rows per affected chunk. Many corrupt bytes still encoded finite FP8 values and silently altered the embeddings. Other bytes encoded NaN, which the projection expanded across the hidden row and the GDN recurrence carried into later state and output. At 1,728 tokens the real incident showed this path from row 953. The original collective path reproduced the failure at TP4. Tested TP2 controls were exact.
+
+The correction makes only this XPU disk-PLE all-reduce an eager break in breakable PIECEWISE capture. The graph allocates the output buffer and the eager segment runs the same out-of-place reduction over the same bytes before copying into that buffer. The function executes inline under FULL capture. ARC, FP8 storage, summation and all other graph routes retain their settings. Replayed segments with the corrected reduction passed exact byte comparisons. [Disk-PLE patch](patches/011-disk-ple-collective-graph-isolation/disk-ple-collective-graph-isolation.patch)
+
+**Production graph collective integrity.** The earlier corrected build's composition fixture covered all 45 replayable graph shapes per topology. This included 21 target PIECEWISE widths, 12 target FULL decode shapes, four FULL draft shapes and eight STANDARD sampler shapes. At each topology the fixture produced 512 replays, 25,214 exact checks per rank and zero wrong results. Restoring the original in-graph PLE reduce reproduced the TP4 stale window. On the final runtime, inspection found the same collective operation, dtype, shape, group and sequence in the production capture plan after invalid-target detection was added. In-engine audits found zero cross-rank differences over 515 TP4 and 512 TP2 steps in the compared target and draft state and defined sampler results.
+
+#### Invalid proposals and invalid target distributions
+
+STANDARD now checks the rejected step's global draft log-sum-exp across vocabulary shards. When the normalization is NaN or infinite, the verifier resamples from the target distribution, the law for an absent proposal. Ordinary `−Inf` masks with a finite normalization still use the usual proposal residual. The guard reuses the existing reduction. In 40 injected trials for each of NaN and positive infinity, the guarded sampler matched the absent-proposal result. Finite, masked and absent-proposal controls preserved their outputs. [Proposal guard](patches/012-standard-invalid-proposal-protection/standard-invalid-proposal-protection.patch)
+
+Target rows are checked before sampling or grammar masks. A row is invalid if it contains NaN or positive infinity, or has no finite entry. The check covers first-token and non-speculative sampling, row-sharded and graph verification, rejection and bonus tokens. Fixed-shape kernels feed a per-request flag through existing gather and async host-copy paths. The flagged step emits no tokens and publishes no new cache entries. Existing request cleanup retires affected state and returns HTTP 503 (`invalid_target_distribution`), or an error event if streaming has started. The error is retryable. A recently retired request's late output can still trigger containment, and invalid in-flight output is discarded.
+
+APC containment follows hash ancestry across all seven KV groups, including QSA, GDN and disk-PLE checkpoints, and DFlash2 sliding-window blocks. The last validated token frontier sets the first suspect hash block. With no validated frontier since admission, the suspect range starts at block zero. A parent index connects every suspect key to its cached descendants, including branches published by finished requests. The scheduler unhashes every copy after the failing requests release their blocks. Live references and deferred-free fences still govern storage lifetime. A live consumer whose cache hit covered a suspect position fails with retryable `invalid_shared_state` if it has yet to validate that hit. Previously validated sharers and independent requests continue. Fault-injection tests on both topologies covered cache reuse, detached checkpoints, descendants, cancellation, ordinary masks and slot reuse. Removing descendant invalidation let a stale child become reachable after clean republication. [Containment patch](patches/013-invalid-target-and-prefix-cache-containment/invalid-target-and-prefix-cache-containment.patch)
+
+**Parent-index pruning.** Pruning retains the ancestor path of every live, recent or still-cached chain, including ancestors previously evicted from all pools. The in-image CPU fixture used real block pools, seven groups across three pools and a reduced threshold. Across 600 containment cycles and 6,116 prunes, all 77,616 suspect cached blocks were unhashed. Zero descendants became reachable after clean republication and consumer identification had zero violations. Four mutation controls exposed missing ancestry, omitted pruning roots or incomplete descendant closure. Production qualification traffic did not reach the pruning threshold.
+
+### Authentic incident replay
+
+A fresh production TP4 instance replayed the original three-request sequence and the independent follow-up with the original sampling, tools and image inputs. All four completed coherently with valid tool calls. No tool calls were executed, and there were zero containment events.
+
+The last coherent request (S55) reused 126,720 cached prompt tokens in both the historical session and the replays. The first degenerate request (S56) historically reused 110,592 cached tokens. Both reconstructed S56 replays ran cold at the same 129,436-token prompt depth. The earlier runtime reproduced the failure, and the corrected runtime completed coherently.
+
+| Request | Prompt tokens | Cached prompt tokens | Completion tokens | Accepted / proposed |
 | --- | ---: | ---: | ---: | ---: |
-| C1 | 221.9 / 283.6 | 258.2 / 337.0 | 51.9 / 61.0 | 39.7 / 47.6 |
-| C2 | 325.1 / 442.0 | 203.0 / 284.9 | 75.8 / 198.1 | 55.4 / 1,498.2 |
-| C3 | 433.7 / 616.5 | 177.9 / 257.9 | 84.5 / 127.0 | 60.5 / 99.8 |
-| C4 | 487.0 / 721.7 | 150.3 / 226.9 | 90.3 / 138.7 | 64.5 / 104.5 |
+| Preceding continuation | 127,141 | 0 | 2,387 | 1,520 / 6,062 (25.1%) |
+| Last coherent historical request | 128,956 | 126,720 | 188 | 122 / 455 (26.8%) |
+| First degenerate historical request | 129,436 | 0 | 1,265 | 750 / 3,598 (20.8%) |
+| Independent follow-up | 10,920 | 0 | 5,225 | 2,613 / 18,277 (14.3%) |
 
-Two TP4 C2 requests took 1.38 s and 1.60 s to first token. The cause remains undetermined. TTFT tails based on 20 category samples or 48 concurrency samples are undersampled under the BetterBench p99 rule.
+This was one authentic TP4 replay. A prior corrected TP2 check used an adapted sequence with one image omitted. The root-cause evidence comes from instrumented reproduction and the collective controls. The replay confirms coherent generation for the original workload on the qualified runtime.
 
-| Nominal prefill fixture | Actual median prompt tokens TP2 / TP4 | Median prefill tok/s TP2 / TP4 | Median TTFT ms TP2 / TP4 |
-| ---: | ---: | ---: | ---: |
-| 2,000 | 1,517.0 / 1,520.5 | 7,100.7 / 8,626.9 | 211.8 / 174.6 |
-| 8,000 | 5,926.5 / 5,931.5 | 7,152.6 / 7,328.9 | 831.6 / 807.9 |
-| 16,000 | 11,845.5 / 11,801.5 | 7,191.9 / 7,155.9 | 1,647.9 / 1,649.9 |
-| 32,000 | 23,511.5 / 23,598.0 | 7,088.2 / 7,013.5 | 3,315.6 / 3,365.8 |
-| 64,000 | 46,989.5 / 47,093.0 | 6,951.3 / 6,856.3 | 6,764.3 / 6,872.1 |
+### Corrected runtime serving contract
 
-Speculation counts are idle-to-idle serving counter deltas spanning all 426 requests per topology, including warmups and the fixed-temperature prefill phase.
+Both profiles retained BF16 caches, native QSA, read-only disk PLE, K7 STANDARD, batch-sharded sampling, ARC, and FULL and PIECEWISE graph capture. The Level Zero shim loaded in every GPU worker. The advertised input-plus-output limit remained 1,048,576, and the over-limit request returned HTTP 400 with the following request succeeding. Measured BF16 KV capacity was 1,130,581 tokens at TP2 and 1,459,837 at TP4. Focused checks covered tools, reasoning, structured output, vision limits, APC, mixed C1–C4 traffic and DFlash2 decode at depth. The corrected runtime reached 98,304 input tokens at TP2 in focused qualification and 129,436 at TP4 in the incident replay. The 196,608-token residency observation in §7 is historical 1.0.1 evidence.
 
-| Profile | Drafts | Proposed | Verified | Accepted | Accepted / proposed | Accepted / draft | Mean acceptance length |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| TP2 | 48,872 | 342,104 | 342,104 | 104,667 | 30.60% | 2.142 | 3.142 |
-| TP4 | 49,400 | 345,800 | 345,800 | 104,744 | 30.29% | 2.120 | 3.120 |
+### Historical practical session
 
-| Accepted / verified at proposal position | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| TP2 | 69.5% | 46.8% | 32.3% | 23.4% | 17.7% | 13.7% | 10.9% |
-| TP4 | 69.0% | 46.2% | 31.8% | 23.2% | 17.5% | 13.6% | 10.7% |
-
-### Interpret the denominators
-
-| Metric | Measurement boundary |
-| --- | --- |
-| Single-request decode | BetterBench divides `(completion_tokens − 1)` by the time from first to last content-bearing update. Completion includes reasoning. |
-| Weighted decode, TTFT and update gaps | Arithmetic weighted averages of category statistics. Decode and TTFT use category medians. Gap percentiles are computed on the category's update events before weighting the corresponding percentiles. |
-| Concurrency aggregate | Sum of successful completion tokens over the entire level's wall time including TTFT and drain. Median request decode is a separate statistic. |
-| Prefill | Median of each actual prompt count divided by its TTFT. The ratio is computed before aggregation. A nominal 64K fixture sends about 47K tokens. |
-| Stream gaps | Time between content-bearing updates, which can contain several tokens. The percentile describes the update-event population. |
-| Speculative acceptance | Accepted/proposed divides draft tokens by draft tokens. Mean acceptance length adds one verifier token to accepted/draft. Position-specific rates use verified tokens at that position as the denominator. |
-
-The earlier temperature-0.7 TP4 stock run on the preceding execution profile reported 307.7 tok/s weighted decode, about 41 ms weighted TTFT and 718.9 aggregate tok/s at C4. Its image and temperature differed, so the comparison cannot isolate either effect. The final stock run also hit the configured output cap in 127/160 single-stream requests on each topology. Decode speed includes those completions. Useful-answer latency requires observing content that answers the task.
-
-### Clean 1.0.0 image qualification and short-screen parity
-
-These historical checks used the clean 1.0.0 image at `ghcr.io/wu1ff/qwen4-35b-a3b-b70@sha256:d48648daa46a6564b163e4b1bcf5476a9eefe63b3c8c4cbede12e992e199c8db`. The startup checks confirmed native group-32 weights and execution eligibility across all 40 routed layers, loaded all nine libraries on all workers, selected native QSA/indexing and mapped read-only PLE. FULL and all 21 PIECEWISE sizes captured. Greedy and sampled reasoning with EOS, executable interval merging, linked tools, structured output, streaming, cancellation and slot reuse passed both topologies. The one-image case passed both, with a successful ordered two-image case on TP4.
-
-| Clean image smoke | TP2 | TP4 |
-| --- | ---: | ---: |
-| BF16 cache pool tokens | 1,130,581 | 1,459,277 |
-| Advertised context limit | 1,048,576 | 1,048,576 |
-| DFlash2 rounds / proposals verified / accepted | 3,487 / 24,409 / 9,033 | 3,416 / 23,912 / 9,074 |
-| APC reuse on each of two hit queries | 3,456 tokens | 4,032 tokens |
-| APC isolated queries and retrieval correctness | Zero hits, six correct values | Zero hits, six correct values |
-
-One correct APC value was wrapped in bold on each topology and failed the strict literal check. TP4's first warm hit spent 4.84 s while PLE kernels compiled. After that compilation, a replay on the same 4,032-token hit took 107 ms. This is first-use behavior and separate from the warmed screen below.
-
-| Profile | C1 / C2 / C3 / C4 aggregate tok/s | C1 / C2 / C3 / C4 median update gap ms |
-| --- | --- | --- |
-| TP2 pre-packaging control | 242.1 / 381.0 / 451.9 / 516.4 | 14.05 / 17.28 / 19.61 / 22.10 |
-| TP2 clean 1.0.0 | 229.9 / 376.3 / 442.6 / 507.0 | 14.03 / 17.19 / 19.70 / 22.00 |
-| TP4 pre-packaging control | 316.8 / 488.8 / 627.9 / 766.5 | 10.75 / 12.32 / 13.87 / 15.23 |
-| TP4 clean 1.0.0 | 326.1 / 484.9 / 588.5 / 662.7 | 10.75 / 12.27 / 13.90 / 15.24 |
-
-The matched screens used 11 seeded chat, code and math prompts per level with a 192-token cap. The update gap is the median of request medians, and C1 cycle estimates stayed within 0.3%. TP4 C4 repeats returned 815.9 and 814.1 tok/s with gaps of 15.24 and 15.27 ms. The three waves delivered 2,112 tokens each with 3.374, 3.859 and 3.690 tokens per verification. TP4 C3 repeats reached 655.4 and 615.3 tok/s with 13.88 ms gaps. The short screen supports cadence parity within its measured bounds. The clean image’s measured scope was functional smoke and the short parity screen.
-
-### 1.0.1 residency and performance qualification
-
-The corrected `vllm-dflash2` image was compared directly with clean 1.0.0 using 11 matched, seeded chat, code and math fixtures per concurrency on each topology. This warmed screen and the cold residency checks in §7 are the 1.0.1 measurements. The BetterBench tables above retain the original pre-packaging measurements. [Corrective image identity](manifests/residency-shim.json)
-
-| TP | Concurrency | Output cap | 1.0.0 → 1.0.1 aggregate tok/s | 1.0.0 → 1.0.1 median update gap (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| TP2 | 1 | 192 | 251.73 → 249.64 | 14.01 → 14.02 |
-| TP2 | 2 | 64 | 329.02 → 327.62 | 16.91 → 16.75 |
-| TP2 | 3 | 192 | 474.27 → 446.93 | 19.58 → 19.67 |
-| TP2 | 4 | 192 | 523.24 → 522.17 | 22.06 → 22.10 |
-| TP4 | 1 | 192 | 313.15 → 307.41 | 10.77 → 10.74 |
-| TP4 | 2 | 192 | 485.98 → 488.64 | 12.40 → 12.27 |
-| TP4 | 3 | 192 | 623.96 → 648.30 | 13.97 → 13.94 |
-| TP4 | 4 | 192 | 729.45 → 775.93 | 15.35 → 15.24 |
-
-Median streamed update gaps stayed within 1.1%, supporting parity in warmed decode cadence. TP2 C3 aggregate throughput fell 5.8% in the 192-token window with 7.7% fewer tokens per verification and rose 4.2% in the separate 64-token window. The TP2 C2 pair uses the 64-token window because source-archive replay overlapped the 192-token run. Both topologies also passed functional checks for reasoning and EOS, code, tool continuation, structured output, vision limits, APC and DFlash2, with working ARC-enabled XCCL collectives checked under Controller 1.0.2.
-
-### Practical session · NEON DRIFT — A Cyberpunk Flythrough
-
-A DeepSeek Harness coding session used the TP4 INT4 service with `xhigh` reasoning. It exercised multi-turn application implementation and visual debugging using tool results, application tests and revised rendering checks. It is practical continuity evidence on the serving implementation before packaging. The table reports sanitized aggregates and timings.
+A historical coding and visual-debugging session used the TP4 INT4 implementation before the corrective release. It exercised multi-turn work, tool results and application tests. The following client-observed aggregates describe that earlier session. Corrected-runtime qualification is reported above.
 
 | Measurement | Value |
 | --- | ---: |
@@ -375,17 +389,23 @@ A DeepSeek Harness coding session used the TP4 INT4 service with `xhigh` reasoni
 | Pooled client-observed decode | 208.7 tok/s |
 | Median client-observed TTFT | 826 ms |
 | Requests above 445,000 actual prompt tokens | 36 at about 180.1 pooled tok/s |
-| Recorded compactions and inference failures | 0 / 0 |
+| Reported compactions and request failures | 0 / 0 |
 
-The 478,608-token peak produced 159 output tokens over 0.813 s of observed decode in the short final response. Sustained deeper examples include 3,761 output tokens at 450,548 input (175.9 tok/s) and 1,552 output tokens at 466,461 input (166.4 tok/s). Two of the seven requests above 470,000 had at least 512 output tokens and pooled at 166.3 tok/s. Depth, prompt-cache fraction and the output workload changed together. Some render checks used invalid readback state, so the recorded diagnostics cannot establish a unique cause for the visual defect.
+The 478,608-token peak produced 159 output tokens over 0.813 s of observed decode in the short final response. Sustained deeper examples include 3,761 output tokens at 450,548 input (175.9 tok/s) and 1,552 output tokens at 466,461 input (166.4 tok/s). Two of the seven requests above 470,000 had at least 512 output tokens and pooled at 166.3 tok/s. Depth, prompt-cache fraction and the output workload changed together. 
 
 Actual prompt size is the provider's request usage, including cached input. The cumulative values sum repeated prefixes across requests and represent traffic across the session. The cache reuse percentage divides total cache-read tokens by total prompt tokens. The session used a separate heuristic context projection for the client display. That estimate differs from actual request usage. Pooled decode divides all completion tokens by the sum of the client decode durations, from the first qualifying reasoning/text/tool delta to assistant-message settlement. TTFT measures step start to that first delta. These clocks include client and transport work and differ from the benchmark client and server clocks. Server timing, KV pressure and speculative acceptance for this session remain unmeasured in the available records. Completion usage combines reasoning, visible text and tool-related output in one count. The session exercised roughly 46% of the configured window at its peak.
 
-## 12. Lessons, limits and worthwhile next work
+## 12. Qualification limits and remaining performance work
+
+- Invalid-target containment detects non-finite distributions. Finite corruption and coherent-looking but wrong generations remain outside that check. The vendor-internal cause of the ARC replay error remains unknown, and the eager break covers the demonstrated production collective. The separate high-acceptance repetition report remains unresolved.
+- Non-finite state originating at an unsampled row in the final attention layer can remain below a validated frontier when sparse attention skips it. A later reader can fail and may repeat that failure if the affected row stays cached.
+- When the origin cannot be excluded, APC invalidates the whole affected subtree. One already-submitted async step may still run, and the entire flagged step is dropped. Late retired output can cause an idempotent second invalidation and duplicate warning. Parent-index pruning is a linear sweep at the configured threshold and was verified in the reduced-threshold fixture.
+- The authentic replay was a single TP4 sample. The native context limit was checked at admission. A full 1,048,576-token prefill, concurrent near-limit workloads and a long soak were outside the corrected image's qualification.
+- The stock benchmark ran once per topology with no timed telemetry. The TP2 benchmark used PCI-ordered affinity `0,2`; performance of the default `0,1` pair was outside that benchmark. The two TP4 C2 TTFT outliers remain unexplained.
 
 The selected implementation benefited from reducing real work within the measured geometry. INT4 first released about 13.1 GiB of device memory across the target, then the native routing and prefill kernels turned that capacity gain into a decode gain. Vocabulary sharding preserved complete per-row distributions and reduced replicated processing. Shape-specific attention replaced full selector work only where the same causal result and required history writes were available. Disk PLE preserved the checkpoint table bytes and reduced pinned residency, with startup and first-use behavior that depends on filesystem and runtime state.
 
-The reported TP4 C1 isolated replay measurements were 8.26 ms target, 1.28 ms draft and 0.60 ms sampler, with a roughly 10.74 ms serving cycle in the bounded screen. A separate eager attribution on the preceding INT4 target estimated about 5.4 ms in weight streaming, about 1.0 ms in 81 target all-reduces and about 2 ms in small kernels. The eager profile and isolated replay measurements have different clock boundaries. The selector measured about 45–55 µs per QSA layer at long context. Recurrent writes, collectives, remaining glue and the dependent PLE publish provide more specific headroom than a peak matrix-rate estimate.
+The historical TP4 C1 isolated replay measurements were 8.26 ms target, 1.28 ms draft and 0.60 ms sampler, with a roughly 10.74 ms serving cycle in the bounded screen. A separate eager attribution on the preceding INT4 target estimated about 5.4 ms in weight streaming, about 1.0 ms in 81 target all-reduces and about 2 ms in small kernels. The eager profile and isolated replay measurements have different clock boundaries. The selector measured about 45–55 µs per QSA layer at long context. Recurrent writes, collectives, remaining glue and the dependent PLE publish provide more specific headroom than a peak matrix-rate estimate.
 
 | Remaining question | Measured basis and limit |
 | --- | --- |
@@ -393,7 +413,7 @@ The reported TP4 C1 isolated replay measurements were 8.26 ms target, 1.28 ms dr
 | Reduce GDN state traffic | Avoiding speculative intermediate writes was estimated at about 0.2 ms TP4 and 0.35 ms TP2 per cycle. That estimate assumes a new policy can replay accepted tokens while preserving APC checkpoints, preemption and mixed batch state. It remains untested. |
 | Long-context selector and host publish | A replacement for the exact top-512 selector has an estimated opportunity near 0.3 ms at 32K or above. Earlier persistent scoring lost at the largest tested synthetic depth. An earlier ID transfer and vectorized event-driven PLE gather was estimated at about 0.1 ms per cycle, with its complete ordering still unverified. |
 | HC and router | The native HC projection approached the measured read floor. Fusing downstream combine/normalization was estimated at 0.10–0.15 ms, and a different small-row router/shared projection at 0.08–0.10 ms. The tried Triton projection cost 20–50 µs against about 8 µs for oneDNN and one tile faulted. |
-| Qualification bounds | Source reconstruction and the clean smoke are recorded. The clean image's native-length behavior and long soak, multiple simultaneous near-native requests, full native multimodal input and broader alternate topology behavior remain unmeasured. The historical 42/45 authored check result includes long-answer caps and a structured value failure. It is distinct from the final selected implementation's focused qualification. |
+
 
 [foundation]: https://github.com/vllm-project/vllm/pull/71659
 [foundation-merge]: https://github.com/vllm-project/vllm/commit/937ab3837e9b19af5e79681c800e3c2edd3920e5
