@@ -24,7 +24,7 @@
         },
         {
             "id": "dflash2-sglang",
-            "name": "DFlash2 — SGLang (Controller 1.0.2+)",
+            "name": "DFlash2 \u2014 SGLang (Controller 1.0.2+)",
             "version": "1.0.0",
             "archive_url": "https://github.com/wu1ff/B70-LLM-Controller/releases/download/qwen3.8-flash-next-sglang-v1.0.0/dflash2-sglang-1.0.0.tar.gz",
             "sha256": "sha256:24a7d0947822351b3596ba4d9fc7e52abe59270e022b0cc62fda14ec9e7f8dac"
@@ -32,9 +32,9 @@
         {
             "id": "qwen4-35b-a3b-b70",
             "name": "Qwen4-35B-A3B INT4 DFlash2 (Controller 1.0.2+)",
-            "version": "1.0.1",
-            "archive_url": "https://github.com/wu1ff/B70-LLM-Controller/releases/download/qwen4-35b-a3b-v1.0.1/qwen4-35b-a3b-b70-1.0.1.tar.gz",
-            "sha256": "sha256:a94e00c0670c9fced4794982868ccc4553a4be093c31b67cab52f79aac6038c5"
+            "version": "1.0.2",
+            "archive_url": "https://github.com/wu1ff/B70-LLM-Controller/releases/download/qwen4-35b-a3b-v1.0.2/qwen4-35b-a3b-b70-1.0.2.tar.gz",
+            "sha256": "sha256:676cd803817d948f57073de8b819ce334bcd7586f02dd38685e8a330ec21630c"
         }
     ]
 }
